@@ -45,6 +45,17 @@ All notable changes to this project are documented here. The format follows
   releases it.
 
 ### Fixed
+- **The server instructions fit in what a client passes on.** Claude Code
+  gives a model the first 4096 characters of a server's instructions and
+  drops the rest. At 4871 the default text lost the second half of its
+  background-mode rules in every session (the pointer refused over other
+  windows, stale captures of hidden ones, what `background=false` does),
+  and with dry run on the DRY RUN note, which came last, was lost whole.
+  The text is now 3680 characters by default and at most 4054 in any
+  variant, with every rule kept: what went is wording, the reasons behind
+  a rule, and what a tool's own description already says. The dry-run note
+  comes first, and 850 characters stay free for the note a proxy puts in
+  front (hypruse-sandbox). Tests hold each variant to the limit.
 - **Each result is sent once.** FastMCP derived an output schema from
   every tool's return annotation and sent each result twice: as content,
   and again serialized into `structuredContent`, so a screenshot carried

@@ -45,102 +45,97 @@ from hypruse import clipboard as clip
 from hypruse import input as hinput
 from hypruse import screenshot as shot
 
+# Claude Code hands a model the first 4096 characters of a server's
+# instructions and drops the rest (measured on 2.x, 2026-11; not documented).
+# Every variant assembled below has to fit, with room left for the note a
+# proxy puts in front (hypruse-sandbox): tests/test_instructions.py holds
+# the sums. What a tool's own description says is left to it; this text is
+# what an agent needs before it has looked a tool up.
+INSTRUCTIONS_LIMIT = 4096
+PROXY_NOTE_ROOM = 850
+
 INSTRUCTIONS = """\
-hypruse controls a live Hyprland desktop. Workflow: call `desktop` first
-and prefer `hypr`/`launch` (IPC, instant and exact) for anything window-
-or workspace-shaped; use `screenshot` + `pointer`/`keyboard` only to see
-and operate inside application windows. Launchers, bars, notification
-popups, and on-screen keyboards are not windows: `desktop` reports them
-under `layers`. A listed layer is one the compositor tracks, not one you
-can see: it may be transparent or, before Hyprland 0.57, unmapped, so `screenshot` when visibility
-matters. To CLICK a named control inside an app, call `click_ui` FIRST:
-for GTK/Qt apps it resolves the control in the accessibility tree and
-clicks it in ONE call, no image and no pixel estimation (`ui` lists the
-controls and their current values without clicking; `marks` returns a
-numbered screenshot plus legend when you want to SEE what is clickable,
-then `click_ui(mark=N)`). Use screenshot + zoom when the tree exposes
-nothing (terminals, canvas UIs, Electron/Chrome without a flag). To
-verify an effect without a second round-trip, pass `then='desktop'` (a
-fresh snapshot), `then='ui'` (controls with current values, cheapest
-after typing or toggling: the focused window, or for `click_ui` the
-window it just clicked), or `then='screenshot'` to
-the acting call itself instead of calling `desktop` again. `binds` lists
-the owner's own keybinds; to run one, call
-`use_bind` with its combo (synthetic keypresses do NOT trigger compositor
-binds, so `keyboard` is only for shortcuts the focused app handles). After
-actions with delayed effects, block on `wait_for` (window_open,
-title_change, layer_open) instead of sleeping. To run several actions at
-once (click, type, press enter, wait), pass them to `sequence` as one
-call: it stops if
-the desktop changes structurally between steps, so you spend one
-round-trip instead of one per step. It does not catch a bare focus change,
-so give a keyboard step a window= address when typing matters.
+hypruse controls a live Hyprland desktop. Call `desktop` first. Use `hypr`
+and `launch` (IPC, instant and exact) for anything window- or
+workspace-shaped; use `screenshot` with `pointer`/`keyboard` only to see
+and work inside an app's window. Launchers, bars, notification popups and
+on-screen keyboards are not windows: `desktop` lists them under `layers`.
+A listed layer is one the compositor tracks, not one you can see (it may
+be transparent or, before Hyprland 0.57, unmapped): `screenshot` when
+visibility matters.
+
+Controls: to click a named control, call `click_ui` FIRST. For GTK/Qt apps
+it finds the control in the accessibility tree and clicks it in ONE call:
+no image, no pixel estimate. `ui` lists the controls and their
+current values; `marks` returns a numbered screenshot for
+`click_ui(mark=N)`. Use screenshot + `zoom` + `pointer` when the tree
+exposes nothing (terminals, canvas UIs, Electron/Chrome without a flag).
+
+Fewer round trips: pass `then='ui'` (controls and values, cheapest after
+typing or toggling), `then='desktop'` or `then='screenshot'` to an acting
+call to get its effect back. Block on `wait_for` (window_open,
+title_change, layer_open) instead of sleeping. `sequence` runs several
+actions as one call and stops if the desktop changes structurally between
+steps; it does not catch a bare focus change, so give its keyboard steps
+window=.
+
+Keybinds: `binds` lists the owner's own; run one with `use_bind`.
+Synthetic keys do NOT trigger compositor binds, so `keyboard` is only for
+shortcuts the focused app handles.
 
 Coordinates: one space everywhere, Hyprland global logical pixels (window
-`at`, cursor, clicks). Screenshots are pixel space: map back with
-global = geometry[:2] + image_pixel / scale, using the metadata's `scale`
-and `image` [w,h] (they already account for any downscaling). When
-screenshot returns a file path instead of an image, read that file.
+`at`, cursor, clicks). A screenshot is in pixels: global = geometry[:2] +
+image_pixel / scale, with the `scale` its metadata gives (any downscaling
+included). When `screenshot` returns a file path, read that file.
 
-Clicking precisely is hard: estimating a target's pixel from a full-screen
-image is only accurate to within tens of pixels, which misses small
-controls. For anything small, work coarse-to-fine: screenshot the window,
-estimate the target's global point, then call `zoom` at that point and
-re-estimate on the zoomed image before clicking. Zoomed captures come back
-near 1:1 (scale ~1.0) with the target large and their origin in `geometry`,
-so global = geometry[:2] + image_pixel lands cleanly. Estimate by
-proportion (e.g. "60% across a 300px-wide crop → x≈180"), not absolute
-guessing, and after a click that should change something, screenshot again
-to confirm before continuing (stable=true waits out animations).
+Small targets: a point read off a full-screen image is off by tens of
+pixels. Screenshot the window, estimate the point, `zoom` there (about
+1:1, origin in `geometry`), estimate again by proportion ("60% across a
+300px crop is x=180"), then click. After a click that should change
+something, screenshot again (stable=true waits out animations).
 
-Windows: every `window`/`target` argument takes an address from
-`desktop`, or a selector resolved when the call runs: class:REGEX,
-title:REGEX (case-insensitive search) or pid:N. A selector must name
-exactly one window; several or none refuse with the candidates. Prefer a
-selector for an app that restarts (games, crashed apps), whose address
-changes with every new window.
+Windows: every `window`/`target` takes an address from `desktop`, or a
+selector resolved when the call runs: class:REGEX, title:REGEX
+(case-insensitive search) or pid:N. A selector must match exactly one
+window, or the call refuses with the candidates. Prefer a
+selector for an app that restarts (games, crashed apps): its address
+changes each time.
 
 The cursor and keyboard focus are SHARED with the human at the desk:
 finish what you start, and expect every action on their screen to be
-visible. Before typing, pass `keyboard(window=<address>)` so keystrokes
-never land in the wrong window."""
+visible. Pass `keyboard(window=...)` so keys never land in the wrong
+window."""
 
 BACKGROUND_AUTO = """
 Background mode is automatic. An action on the window the human is in
-runs on their screen, as above. An action on any other window runs in the
-background, and the human's cursor, keyboard focus and workspace stay
-where they are: `click_ui` presses the control through its accessibility
-action, `keyboard(window=...)` types through the accessibility interface
-or sends the keys to that window alone, and `launch` with no workspace
-opens the app on one of the agent's own workspaces ({workspaces}), out of
-the human's sight. Each result says which method it used and whether the
-human's focus stayed put; a check box, slider or field is read back, and
-a WARNING means the human's focus moved during it, so stop and say so. Check
-a button press or keys with `ui`. The pointer cannot work in the background,
-so it is refused over any window but the human's: press controls there
-with `click_ui`. A hidden window's screenshot can be stale (many apps stop
-drawing while hidden), so read its state with `ui`. When something cannot
-be done in the background, the refusal says why. `background=false` does
-it on the human's screen instead and takes it over, so pass that only
-when the human expects it."""
+runs on their screen, as above. On any other window it runs in the
+background, and the human's cursor, focus and workspace stay put:
+`click_ui` presses the control through its accessibility action,
+`keyboard(window=...)` types through accessibility or sends the keys to
+that window alone, and `launch` with no workspace opens the app on one of
+the agent's own workspaces ({workspaces}). Each result says which method
+it used, and reads a check box, slider or field back; a WARNING means the
+human's focus moved, so stop and say so. Check a press or keys with `ui`.
+The pointer is refused over any window but the human's: use `click_ui`
+there. A hidden window's screenshot can be stale, so read its state with
+`ui`. A refusal says why. `background=false` does it on the human's
+screen and takes it over, so pass it only when the human expects that."""
 
 BACKGROUND_GUARANTEE = """
 Background mode is GUARANTEED for this session (HYPRUSE_BACKGROUND=1).
 You work only on windows you opened (with `launch`, and the dialogs those
 apps open), on the agent's own workspaces ({workspaces}): a window the
 human put there is theirs. Nothing you do may move the human's cursor,
-take their keyboard focus or switch their workspace. `launch` opens apps there, `click_ui` presses
-controls through the accessibility tree, and `keyboard` needs window= and
-types into that window in the background. The pointer, workspace
-switches, focus_window, fullscreen and use_bind are refused, and
-background=false cannot override that. `launch` still runs its command as
-given, so never launch a command that drives the desktop itself, and an
-app that is already running (a browser) opens its window on the human's
-screen first, from the human's process, so it is not yours: start a
-separate instance (its own profile). A result with a WARNING means
+take their focus or switch their workspace. `click_ui` presses controls
+through accessibility; `keyboard` needs window= and types into that
+window. The pointer, workspace switches, focus_window, fullscreen and
+use_bind are refused, and background=false cannot override that. Never
+launch a command that drives the desktop itself. An app already running
+(a browser) opens its window on the human's screen, so it is not yours:
+start a separate instance (its own profile). A WARNING in a result means
 the human's focus moved: stop and tell them. A hidden window's screenshot
-can be stale (many apps stop drawing while hidden), so read its state
-with `ui`. When something cannot be done, ask the human."""
+can be stale, so read its state with `ui`. When something cannot be done,
+ask the human."""
 
 BACKGROUND_OFF = """
 Background mode is off for this session (HYPRUSE_BACKGROUND=0): every
@@ -197,21 +192,23 @@ global = geometry[:2] + image_pixel / scale, using the metadata's
 When screenshot returns a file path instead of an image, read that
 file."""
 
+# Goes first: it overrides everything after it, and the end of a text that
+# runs long is what a client cuts.
 DRYRUN_NOTE = """\
-
 DRY RUN IS ON for this session (HYPRUSE_DRYRUN). Every acting tool still
-validates its arguments and runs every trust guard, then reports what it
-WOULD have done and delivers nothing: no click, no keystroke, no window
-op reaches the desktop. Results say so, and the screen will not change,
-so do NOT retry an action because "it did not work". Plan the work and
-report the plan; the human replays it when they are satisfied with it."""
+checks its arguments and runs every trust guard, then reports what it
+WOULD have done: nothing reaches the desktop, and the screen will not
+change. Do NOT retry an action because "it did not work". Plan the work
+and report the plan; the human replays it when satisfied.
+
+"""
 
 READONLY = flags.safety_flag("HYPRUSE_READONLY")
 CLIPBOARD = os.environ.get("HYPRUSE_CLIPBOARD", "").lower() in ("1", "true", "yes", "on")
 
 _instructions = READONLY_INSTRUCTIONS if READONLY else INSTRUCTIONS + _background_instructions()
 if journal.dry_run() and not READONLY:  # read-only has nothing to simulate
-    _instructions += DRYRUN_NOTE
+    _instructions = DRYRUN_NOTE + _instructions
 
 # Content blocks. The MCP types are pydantic models that `mcp.types` builds
 # at import, and that import is most of a shell verb's startup time, so the
