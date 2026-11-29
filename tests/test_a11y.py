@@ -1,6 +1,7 @@
 """AT-SPI accessibility reader (a11y.py). The traversal/filtering is tested
 against a fake tree; the busctl JSON parsing against canned output."""
 
+import contextlib
 import subprocess
 
 import pytest
@@ -90,10 +91,22 @@ class FakeBus:
         self.pids = pids or {}
         self.toolkits = toolkits or {}
 
+    cache = None  # a list of AT-SPI cache items, for a toolkit that keeps one
+
     def call(self, svc, path, iface, method, *sig):
+        if method == "GetItems":
+            if self.cache is None:  # what GTK 3 and an app without a cache answer
+                raise a11y.CallRefused("GetItems failed: UnknownMethod")
+            return [self.cache]
+        if (svc, path) not in self.nodes:  # the real bus refuses an unknown object
+            raise a11y.CallRefused(f"{method} failed: UnknownObject")
         node = self.nodes[(svc, path)]
+        if method == "Get":  # Properties.Get(iface, name), as Bus.prop sends it
+            return [self.prop(svc, path, sig[1], sig[2])]
         if method == "GetInterfaces":
             return [node.get("ifaces", [])]
+        if method == "GetAttributes":
+            return [node.get("attrs", {})]
         if method == "GetText":
             start, end = int(sig[1]), int(sig[2])  # sig = (signature, start, end)
             return [node.get("text", "")[start:end]]
@@ -133,6 +146,15 @@ class FakeBus:
             node["text"] = old[:pos] + text + old[pos:]
             return [True]
         raise AssertionError(method)
+
+    def call_many(self, calls):
+        out = []
+        for c in calls:
+            try:
+                out.append(self.call(*c))
+            except a11y.CallRefused as exc:
+                out.append(exc)
+        return out
 
     def prop(self, svc, path, iface, name):
         if name == "ToolkitName":
@@ -898,6 +920,8 @@ def test_an_explicit_owner_is_the_windows_app_whatever_the_walk_root(no_proc):
     owner = a11y.Owner(bus, "app", HOSTILE_PID)
     assert a11y.focused_text(bus, "victim", "/root", owner=owner) is None
     assert a11y.find_elements(bus, "victim", "/root", owner=owner)[0] == []
+    assert a11y.editable_fields(bus, "victim", "/root", owner=owner) == ([], True)
+    assert a11y.focused_role(bus, "victim", "/root", owner=owner) is None
     assert "victim" not in bus.touched
 
 
@@ -949,6 +973,16 @@ def test_a_frame_on_another_apps_connection_is_not_this_window(no_proc):
                                  owner=owner) is None
     assert a11y.window_frame(bus, "app", "/root", "Hostile", (800, 600),
                              owner=owner) == ("app", "/root")
+    # with a frame of its own beside it, the foreign one named like the
+    # window is still no candidate (one frame alone returns the root anyway)
+    nodes[("app", "/root")]["children"].append(("app", "/own"))
+    nodes[("app", "/own")] = {"role": 23, "name": "Other", "extent": (0, 0, 640, 480),
+                              "children": []}
+    assert a11y.window_frame(bus, "app", "/root", "Hostile", (800, 600),
+                             owner=owner) == ("app", "/root")
+    assert a11y.window_frame(bus, "app", "/root", "Other", (640, 480),
+                             owner=owner) == ("app", "/root")  # one owned frame: the root
+    assert "victim" not in bus.touched
 
 
 def test_the_title_fallback_does_not_match_another_apps_frame(no_proc):
@@ -1049,3 +1083,593 @@ def test_a_walk_survives_a_hostile_node():
     }
     found, _ = a11y.find_elements(Hostile(nodes), "app", "/root")
     assert [e["name"] for e in found] == ["OK"]
+
+
+# --- the walk's batches and the toolkit's cache ---------------------------------
+
+
+class _Counting(FakeBus):
+    """Counts round trips: a call is one, a batch of calls is one."""
+
+    def __init__(self, nodes):
+        super().__init__(nodes)
+        self.trips, self.single = 0, []
+
+    def call(self, svc, path, iface, method, *sig):
+        if not getattr(self, "_in_batch", False):
+            self.trips += 1
+            self.single.append(method)
+        return super().call(svc, path, iface, method, *sig)
+
+    def call_many(self, calls):
+        self.trips += 1
+        self._in_batch = True
+        try:
+            return super().call_many(calls)
+        finally:
+            self._in_batch = False
+
+
+def _wide(n):
+    """A frame with n plain buttons under the app root."""
+    nodes = {("app", "/root"): {"role": 75, "name": "app", "children": [("app", "/f")]},
+             ("app", "/f"): {"role": 23, "name": "frame",
+                             "children": [("app", f"/b{i}") for i in range(n)]}}
+    for i in range(n):
+        nodes[("app", f"/b{i}")] = {"role": 43, "name": f"B{i}", "extent": (i, 0, 10, 10),
+                                    "states": ALL_STATES, "children": []}
+    return nodes
+
+
+def test_the_walk_reads_its_objects_in_batches_not_one_call_each():
+    bus = _Counting(_wide(200))
+    seen = [(n, w) for w in [a11y._Walk(bus, ("app", "/root"), 1000)] for n in w]
+    assert len(seen) == 202
+    # name, role and children of 202 objects one call at a time would be 606
+    # round trips; in batches of up to 64 objects, about a dozen
+    assert bus.trips <= 12, bus.trips
+
+
+def test_a_batched_walk_finds_what_a_call_by_call_walk_finds():
+    nodes = _wide(150)
+    batched, _ = a11y.find_elements(FakeBus(nodes), "app", "/root", max_results=500)
+    one_by_one = []
+    for svc, path in [("app", f"/b{i}") for i in range(150)]:  # document order
+        one_by_one.append(a11y._name(FakeBus(nodes), svc, path))
+    assert [e["name"] for e in batched] == one_by_one
+
+
+def test_skip_and_the_budget_behave_as_before_with_batches():
+    bus = FakeBus(_wide(10))
+    walk = a11y._Walk(bus, ("app", "/root"), 5)
+    out = []
+    for node in walk:
+        out.append(node)
+    assert len(out) == 5 and walk.truncated
+    walk = a11y._Walk(bus, ("app", "/root"), 100)
+    out = []
+    for node in walk:
+        out.append(node)
+        if node == ("app", "/f"):
+            walk.skip()  # its children are not walked
+    assert out == [("app", "/root"), ("app", "/f")] and not walk.truncated
+
+
+def test_a_refused_object_in_a_batch_reads_as_absence_like_one_call_does():
+    nodes = _wide(3)
+    nodes[("app", "/f")]["children"].append(("app", "/gone"))  # listed, but not there
+    walk = a11y._Walk(FakeBus(nodes), ("app", "/root"), 100)
+    seen = list(walk)
+    assert ("app", "/gone") in seen
+    assert walk.name(("app", "/gone")) == "" and walk.role(("app", "/gone")) == -1
+    assert walk.children(("app", "/gone")) == []
+
+
+def test_the_walk_trusts_live_children_not_a_stale_toolkit_cache():
+    # GTK 4 keeps a hidden widget it once realized in its AT-SPI cache and
+    # leaves out a newly shown one it has not, with the counts still
+    # matching. A sign-in page swaps its email field for a password field:
+    # the walk must find the password field the live tree shows.
+    R, W, B = ("app", "/root"), ("app", "/win"), ("app", "/box")
+    EMAIL, PW, NEXT = ("app", "/email"), ("app", "/pw"), ("app", "/next")
+    nodes = {
+        R: {"role": 75, "name": "app", "children": [W]},
+        W: {"role": 23, "name": "Sign in", "children": [B]},
+        B: {"role": 39, "name": "", "children": [PW, NEXT]},  # live: email hidden, pw shown
+        EMAIL: {"role": 79, "name": "Email", "states": {7, 25, 30}, "children": []},
+        PW: {"role": 40, "name": "Password", "states": {7, 25, 30}, "children": []},
+        NEXT: {"role": 43, "name": "Next", "children": []},
+    }
+    bus = _Counting(nodes)
+    bus.cache = [  # the stale cache: email where pw now is, child count 2 matching
+        [list(n), list(R), list(p), i, c, [], nodes[n]["name"], nodes[n]["role"], "", [0, 0]]
+        for n, p, i, c in ((R, ("app", "/"), 0, 1), (W, R, 0, 1), (B, W, 0, 2),
+                           (EMAIL, B, 0, 0), (NEXT, B, 1, 0))]
+    assert a11y.editable_fields(bus, *R) == ([("app", "/pw", 40)], True)
+    assert "GetItems" not in bus.single
+
+
+def test_a_safety_walk_does_not_ask_for_names():
+    bus = _Counting(_wide(30))
+    calls = []
+    orig = bus.call_many
+    bus.call_many = lambda cs: calls.extend(c[3] for c in cs) or orig(cs)
+    a11y.editable_fields(bus, "app", "/root")
+    assert "Get" not in calls and {"GetRole", "GetChildren", "GetState"} <= set(calls)
+
+
+# --- result details read in batches ---------------------------------------------
+
+
+def _mixed():
+    """Every kind of record find_elements builds, and the ways a read fails."""
+    n = {}
+
+    def add(key, **d):
+        n[("app", key)] = {"children": [], "extent": (5, 5, 20, 10), "states": ALL_STATES, **d}
+
+    add("/btn", role=43, name="OK", role_name="push button")
+    add("/check", role=7, name="Agree", states=ALL_STATES | {4})
+    add("/toggle", role=62, name="Bold", states=ALL_STATES | {20})
+    add("/text", role=79, name="Note", ifaces=["org.a11y.atspi.Text"], text="hello",
+        states=ALL_STATES | {7})
+    add("/long", role=61, name="Doc", ifaces=["org.a11y.atspi.Text"], text="x" * 250)
+    add("/empty", role=79, name="Empty", ifaces=["org.a11y.atspi.Text"], text="")
+    add("/notext", role=79, name="No iface", ifaces=[])
+    add("/slider", role=51, name="Volume", ifaces=["org.a11y.atspi.Value"], cur=33.0,
+        min=0.0, max=66.0)
+    add("/flat", role=52, name="Spin", ifaces=["org.a11y.atspi.Value"], cur=3.0, min=1.0,
+        max=1.0)
+    add("/novalue", role=51, name="No value", ifaces=[])
+    add("/ak", role=43, name="AccessKit", role_name=None)  # no GetRoleName
+    add("/flatbox", role=43, name="Zero size", extent=(5, 5, 0, 10))
+    add("/far", role=43, name="Wild", extent=(99999, 5, 10, 10))
+    add("/noext", role=43, name="No extents", extent=None)
+    add("/pw", role=40, name="Password", states=ALL_STATES | {7})
+    nodes = dict(n)
+    nodes[("app", "/root")] = {"role": 75, "name": "app", "children": list(n)}
+    return nodes
+
+
+def test_batched_records_are_the_records_element_builds():
+    nodes = _mixed()
+    bus = FakeBus(nodes)
+    cands = [(s, p, d["role"], d["name"]) for (s, p), d in nodes.items() if p != "/root"]
+    batched = a11y._elements(bus, cands)
+    one_by_one = [a11y._element(bus, s, p, r, nm, actionable=False) for s, p, r, nm in cands]
+    assert [None if b is None else list(b.items()) for b in batched] == \
+        [None if o is None else list(o.items()) for o in one_by_one]  # key order too
+    by_path = {c[1]: b for c, b in zip(cands, batched, strict=True)}
+    assert by_path["/long"]["value"].endswith("...") and by_path["/empty"]["value"] == ""
+    assert by_path["/slider"]["percent"] == 50 and "percent" not in by_path["/flat"]
+    assert by_path["/ak"]["role"] == "button"  # named from the role number, as libatspi does
+    assert by_path["/noext"] is None and by_path["/far"] is None and by_path["/flatbox"] is None
+    assert by_path["/pw"]["field"] is True and "value" not in by_path["/pw"]  # never read
+
+
+def test_find_elements_builds_its_results_in_a_few_round_trips():
+    bus = _Counting(_wide(120))
+    els, _ = a11y.find_elements(bus, "app", "/root", max_results=500)
+    assert len(els) == 120
+    # 3 detail calls for each of 120 results would be 360 round trips alone
+    assert bus.trips <= 12, bus.trips
+
+
+def test_editable_text_states_are_batched_without_reading_passwords():
+    nodes = _wide(120)
+    for i in range(120):
+        nodes[("app", f"/b{i}")].update(
+            role=61, states=ALL_STATES | {7}, ifaces=["org.a11y.atspi.Text"], text="hello")
+    nodes[("app", "/b119")].update(role=40, text="secret")
+    bus = _Counting(nodes)
+    elements, truncated = a11y.find_elements(bus, "app", "/root", max_results=500)
+    assert len(elements) == 120 and not truncated
+    assert all(e["field"] for e in elements)
+    assert elements[0]["value"] == "hello" and "value" not in elements[-1]
+    assert "GetState" not in bus.single
+    assert bus.trips < 30, bus.trips
+
+
+def _chromium_tree(scale=1.6):
+    root, host, doc, button, chrome = [("app", p) for p in
+                                     ("/root", "/host", "/doc", "/button", "/chrome")]
+    return {
+        root: {"role": 23, "name": "Browser", "children": [chrome, host]},
+        chrome: {"role": 43, "name": "Reload", "children": [],
+                 "extent": (10, 20, 30, 30), "states": ALL_STATES},
+        host: {"role": 39, "name": "", "children": [doc], "extent": (20, 80, 500, 400),
+               "attrs": {"class": "ContentsContainerView"}},
+        doc: {"role": 95, "name": "Page", "children": [button],
+              "extent": tuple(round(v * scale) for v in (20, 80, 500, 400))},
+        button: {"role": 43, "name": "Save", "children": [], "states": ALL_STATES,
+                 "extent": tuple(round(v * scale) for v in (60, 120, 100, 40))},
+    }
+
+
+@pytest.mark.parametrize("scale", [0.8, 1.0, 1.25, 1.6, 2.0])
+def test_chromium_web_bounds_become_logical_but_browser_chrome_stays_logical(scale):
+    bus = FakeBus(_chromium_tree(scale), toolkits={"app": "Chromium"})
+    elements, _ = a11y.find_elements(bus, "app", "/root")
+    assert [(e["name"], e["extent"]) for e in elements] == [
+        ("Reload", (10, 20, 30, 30)), ("Save", (60, 120, 100, 40))]
+    filtered, _ = a11y.find_elements(bus, "app", "/root", name="Save")
+    assert filtered == elements[1:]
+
+
+def test_nested_web_documents_inherit_one_conversion():
+    nodes = _chromium_tree()
+    nodes[("app", "/doc")]["children"] = [("app", "/iframe")]
+    nodes[("app", "/iframe")] = {"role": 95, "name": "Inner", "children": [("app", "/button")],
+                                 "extent": (64, 160, 400, 300)}
+    bus = FakeBus(nodes, toolkits={"app": "Chromium"})
+    elements, _ = a11y.find_elements(bus, "app", "/root", name="Save")
+    assert elements[0]["extent"] == (60, 120, 100, 40)
+
+
+def test_a_label_found_field_is_converted_even_when_the_result_cap_stops_the_walk():
+    nodes = _chromium_tree()
+    field = ("app", "/button")
+    nodes[field].update(role=79, name="", states=ALL_STATES | {7})
+    nodes[("app", "/doc")]["children"].insert(0, ("app", "/label"))
+    nodes[("app", "/label")] = {"role": 29, "name": "Save", "children": [],
+                                "relations": [(1, [field])]}
+    elements, _ = a11y.find_elements(FakeBus(nodes, toolkits={"app": "Chromium"}),
+                                     "app", "/root", name="Save", max_results=1)
+    assert len(elements) == 1 and elements[0]["extent"] == (60, 120, 100, 40)
+
+
+def test_a_label_found_field_in_another_container_is_converted_when_the_cap_stops_the_walk():
+    # <div><label for=f>Save</label></div><div><input id=f></div>: the walk
+    # stops at the cap before it reaches the field's own container
+    nodes = _chromium_tree()
+    field, label = ("app", "/button"), ("app", "/label")
+    nodes[field].update(role=79, name="", states=ALL_STATES | {7})
+    nodes[("app", "/doc")]["children"] = [("app", "/d1"), ("app", "/d2")]
+    nodes[("app", "/d1")] = {"role": 39, "name": "", "children": [label]}
+    nodes[("app", "/d2")] = {"role": 39, "name": "", "children": [field]}
+    nodes[label] = {"role": 29, "name": "Save", "children": [], "relations": [(1, [field])]}
+    elements, _ = a11y.find_elements(FakeBus(nodes, toolkits={"app": "Chromium"}),
+                                     "app", "/root", name="Save", max_results=1)
+    assert len(elements) == 1 and elements[0]["extent"] == (60, 120, 100, 40)
+
+
+@pytest.mark.parametrize("toolkit", ["GTK", "Qt", "", "Chromium"])
+def test_unproven_document_scaling_is_left_alone(toolkit):
+    nodes = _chromium_tree()
+    if toolkit == "Chromium":
+        nodes[("app", "/host")]["attrs"] = {"tag": "iframe"}
+    bus = FakeBus(nodes, toolkits={"app": toolkit})
+    elements, _ = a11y.find_elements(bus, "app", "/root", name="Save")
+    assert elements[0]["extent"] == (96, 192, 160, 64)
+
+
+def test_document_size_mismatch_is_not_assumed_to_be_scaling():
+    nodes = _chromium_tree()
+    nodes[("app", "/doc")]["extent"] = (32, 128, 800, 900)
+    elements, _ = a11y.find_elements(FakeBus(nodes, toolkits={"app": "Chromium"}),
+                                     "app", "/root", name="Save")
+    assert elements[0]["extent"] == (96, 192, 160, 64)
+
+
+def test_results_keep_walk_order_and_the_cap_around_a_label_found_field():
+    # a name search: a direct match, then a label naming an unnamed field,
+    # then another direct match; the label's field takes its place in order
+    R, F = ("app", "/root"), ("app", "/f")
+    A, LAB, FLD, B = ("app", "/a"), ("app", "/lab"), ("app", "/fld"), ("app", "/b")
+    nodes = {
+        R: {"role": 75, "name": "app", "children": [F]},
+        F: {"role": 23, "name": "frame", "children": [A, LAB, B, FLD]},
+        A: {"role": 43, "name": "Find next", "extent": (1, 1, 5, 5), "states": ALL_STATES,
+            "children": []},
+        LAB: {"role": 29, "name": "Find", "relations": [(1, [FLD])], "children": []},
+        B: {"role": 43, "name": "Find all", "extent": (2, 2, 5, 5), "states": ALL_STATES,
+            "children": []},
+        FLD: {"role": 79, "name": "", "extent": (3, 3, 50, 9), "states": ALL_STATES | {7},
+              "ifaces": [], "children": []},
+    }
+    els, _ = a11y.find_elements(FakeBus(nodes), *R, name="find")
+    assert [e["path"] for e in els] == ["/a", "/fld", "/b"]  # the field once, in label order
+    els, _ = a11y.find_elements(FakeBus(nodes), *R, name="find", max_results=1)
+    assert [e["path"] for e in els] == ["/a"]
+    els, _ = a11y.find_elements(FakeBus(nodes), *R, name="find", max_results=2)
+    assert [e["path"] for e in els] == ["/a", "/fld"]
+
+
+def test_the_walk_stops_at_the_cap_and_reads_no_result_past_it():
+    # 61 buttons, then a long unnamed tail: reading one at a time stopped
+    # after the 60th; the batches must not read on past it
+    nodes = _wide(61)
+    for i in range(3000):
+        nodes[("app", "/f")]["children"].append(("app", f"/u{i}"))
+        nodes[("app", f"/u{i}")] = {"role": 73, "name": "", "children": []}
+    bus = FakeBus(nodes)
+    calls = []
+    orig = bus.call_many
+    bus.call_many = lambda cs: calls.extend(cs) or orig(cs)
+    els, truncated = a11y.find_elements(bus, "app", "/root", max_results=60)
+    assert len(els) == 60 and not truncated
+    assert len(calls) < 450, len(calls)  # one at a time read 66 objects, 378 calls
+
+
+def test_an_element_past_the_cap_is_never_read():
+    nodes = _wide(3)
+    nodes[("app", "/f")]["children"].append(("app", "/nan"))
+    nodes[("app", "/nan")] = {"role": 51, "name": "Bad", "extent": (1, 1, 5, 5),
+                              "states": ALL_STATES, "ifaces": ["org.a11y.atspi.Value"],
+                              "cur": float("nan"), "min": 0.0, "max": 1.0, "children": []}
+    bus = FakeBus(nodes)
+    detail = []  # the reads that build a result, not the walk's own
+    orig = bus.call_many
+    bus.call_many = lambda cs: detail.extend(
+        c[1] for c in cs if c[3] in ("GetExtents", "GetInterfaces", "Get") and c[-1] != "Name"
+    ) or orig(cs)
+    els, _ = a11y.find_elements(bus, "app", "/root", max_results=3)  # NaN would raise if read
+    assert [e["name"] for e in els] == ["B0", "B1", "B2"]
+    assert "/nan" not in detail
+
+
+@pytest.mark.parametrize("cur, low, high", [(float("nan"), 0.0, 1.0), (float("inf"), 0.0, 1.0),
+                                            (0.5, float("-inf"), float("inf"))])
+def test_a_slider_reporting_nan_or_infinity_gives_no_percent_instead_of_failing(cur, low, high):
+    nodes = _wide(1)
+    nodes[("app", "/b0")].update(role=51, ifaces=["org.a11y.atspi.Value"], cur=cur, min=low,
+                                 max=high)
+    bus = FakeBus(nodes)
+    batched = a11y._elements(bus, [("app", "/b0", 51, "B0")])[0]
+    single = a11y._element(bus, "app", "/b0", 51, "B0", actionable=False)
+    assert "percent" not in batched and list(batched.items()) == list(single.items())
+
+
+# --- the fork's ownership check and tolerant readers, in the batched walk ------
+#
+# Upstream's walk asks an object for its basics ahead of its turn, in one
+# batch with the next ones on the stack, and builds its results in batches
+# read by helpers with no _tolerant reader around them. The fork's check sat
+# where a child was pushed, one call at a time: left at an object's turn it
+# would come after the batch that had already asked the object. LoggingBus
+# sees every call of a batch (FakeBus.call_many sends them through call).
+
+_OWN_BUTTON = {"role": 43, "role_name": "push button", "extent": (5, 5, 60, 20),
+               "states": ALL_STATES, "children": []}
+
+
+def _interleaved(extra=None):
+    """The hostile window with its own controls BEFORE and between the
+    victim's objects, so a foreign sibling waits on the stack while an owned
+    one is read: the place a batch would ask it early."""
+    kids = [("app", "/a"), ("victim", "/entry"), ("app", "/b"), ("victim", "/send"),
+            ("victim", "/root")]
+    return _hostile(kids, {("app", "/a"): {**_OWN_BUTTON, "name": "A"},
+                           ("app", "/b"): {**_OWN_BUTTON, "name": "B"}, **(extra or {})})
+
+
+@pytest.mark.parametrize("read", [
+    lambda bus: a11y.find_elements(bus, "app", "/root", actionable=False),
+    lambda bus: a11y.find_elements(bus, "app", "/root", name="Send"),
+    lambda bus: a11y.find_elements(bus, "app", "/root", name="Message", actionable=False),
+    lambda bus: a11y.focused_role(bus, "app", "/root"),
+    lambda bus: a11y.focused_text(bus, "app", "/root"),
+    lambda bus: a11y.editable_fields(bus, "app", "/root"),
+], ids=["ui", "click_ui", "ui-by-name", "focused_role", "focused_text", "editable_fields"])
+def test_no_batch_asks_a_foreign_sibling_ahead_of_its_turn(no_proc, read):
+    bus = _interleaved()
+    read(bus)
+    assert "app" in bus.touched and "victim" not in bus.touched
+
+
+def test_the_owned_siblings_of_a_foreign_object_are_still_read(no_proc):
+    bus = _interleaved()
+    found, truncated = a11y.find_elements(bus, "app", "/root", actionable=False)
+    assert [(e["svc"], e["name"]) for e in found] == [("app", "Hostile"), ("app", "A"),
+                                                      ("app", "B")]
+    assert not truncated
+    assert a11y.focused_text(bus, "app", "/root") is None  # the victim's field has the focus
+    assert a11y.editable_fields(bus, "app", "/root") == ([], True)
+
+
+def test_a_walk_keeps_no_foreign_object_in_its_child_lists_or_parents(no_proc):
+    bus = _interleaved()
+    walk = a11y._Walk(bus, ("app", "/root"), 100)
+    assert [n[0] for n in walk] == ["app"] * 4  # root, frame, a, b
+    assert walk.children(("app", "/frame")) == [("app", "/a"), ("app", "/b")]
+    assert {n[0] for pair in walk.parents.items() for n in pair} == {"app"}
+
+
+def test_a_walk_answers_for_a_foreign_object_without_asking_it(no_proc):
+    # the accessors a caller holds take any (service, path): nothing in the
+    # walk writes a call to an object its owner does not own
+    bus = _interleaved()
+    walk = a11y._Walk(bus, ("app", "/root"), 100, fields=("name", "role", "states"))
+    entry = ("victim", "/entry")
+    assert (walk.name(entry), walk.role(entry), walk.states(entry), walk.children(entry)) == (
+        "", -1, set(), [])
+    assert bus.touched == set()
+
+
+def test_a_foreign_root_is_not_asked_by_the_first_batch(no_proc):
+    bus = _interleaved()
+    owner = a11y.Owner(bus, "app", HOSTILE_PID)
+    assert list(a11y._Walk(bus, ("victim", "/root"), 100, owner)) == []
+    assert bus.touched == set()
+
+
+def test_a_chromium_document_on_another_app_is_not_measured(no_proc):
+    # the Chromium calibration reads a document's extents and its parent's
+    # attributes: both are objects the walk reached, so owned ones
+    doc = ("victim", "/doc")
+    bus = _interleaved({doc: {"role": 95, "name": "", "extent": (0, 0, 1600, 1200),
+                        "states": ALL_STATES, "children": [("victim", "/send")]}})
+    bus.nodes[("app", "/frame")]["children"].append(doc)
+    bus.nodes[("app", "/frame")]["attrs"] = {"class": "BrowserView"}
+    bus.toolkits["app"] = "Chromium"
+    found, _ = a11y.find_elements(bus, "app", "/root", actionable=False)
+    assert {e["svc"] for e in found} == {"app"}
+    assert "victim" not in bus.touched
+
+
+def test_a_web_process_of_the_windows_own_app_is_read_in_the_same_batches(no_proc):
+    # the other half of the rule: an owned second connection (WebKitGTK's
+    # web process) is walked, prefetched and built like the app's own
+    web = ("web", "/doc")
+    bus = _interleaved({web: {**_OWN_BUTTON, "name": "Web"}})
+    bus.nodes[("app", "/frame")]["children"].insert(1, web)
+    owner = a11y.Owner(bus, "app", HOSTILE_PID)
+    found, _ = a11y.find_elements(bus, "app", "/root", actionable=False, owner=owner)
+    assert [(e["svc"], e["name"]) for e in found] == [
+        ("app", "Hostile"), ("app", "A"), ("web", "Web"), ("app", "B")]
+    assert "victim" not in bus.touched
+
+
+_ODD_REPLIES = [[], ["text"], [[1, 2]], [float("inf")], [float("nan")], [[["x"]]], [None],
+                [{"a": 1}], [[object()]], [[float("inf"), 1, 2, 3]], [[1, 2, float("inf"), 4]],
+                [[["s", 5], [7, "/p"]]], [2 ** 80], [[2 ** 80, 1, 2, 3]]]
+
+
+@pytest.mark.parametrize("reply", _ODD_REPLIES)
+def test_a_malformed_reply_in_a_batch_reads_as_not_there(reply):
+    # C14 for the batched readers: one reply of the wrong shape must not
+    # raise past the walk, which no caller's `except A11yError` would catch
+    bus = OddBus(reply)
+    assert isinstance(a11y._read("name", reply), str)
+    assert isinstance(a11y._read("role", reply), int)
+    assert isinstance(a11y._read("children", reply), list)
+    assert isinstance(a11y._read("states", reply), set)
+    cands = [("s", "/p", 61, "Text"), ("s", "/q", 51, "Slider"), ("s", "/r", 43, "Button")]
+    built = a11y._elements(bus, cands)
+    assert len(built) == 3 and all(e is None or isinstance(e, dict) for e in built)
+    values = a11y._values_of(bus, [(i, c, {7}) for i, c in enumerate(cands)])
+    assert set(values) == {0, 1, 2} and all(isinstance(v, dict) for v in values.values())
+    assert a11y._document_transform(bus, ("s", "/p"), ("s", "/q")) is None
+    found, _ = a11y.find_elements(bus, "s", "/p", actionable=False)
+    assert isinstance(found, list)
+    a11y.find_elements(bus, "s", "/p", name="x")
+    a11y.focused_role(bus, "s", "/p")
+    a11y.focused_text(bus, "s", "/p")
+    assert isinstance(a11y.editable_fields(bus, "s", "/p")[0], list)
+
+
+def test_a_child_that_is_not_a_service_and_a_path_never_reaches_a_batch():
+    # one call that cannot be written fails every call sent with it, and a
+    # path the bus refuses closes the connection under every other read
+    reply = [[["s", 5], [7, "/p"], ["s", None], ["s", "/ok"], ["s"]]]
+    assert a11y._read("children", [[["s", 5], [7, "/p"], ["s", None], ["s", "/ok"]]]) == [
+        ("s", "/ok")]
+    assert a11y._read("children", reply) == []  # a pair of the wrong length: none of it is kept
+    odd = [["s", "not a path"], ["s", "/a//b"], ["s", "/a/"], ["s", "/a b"], ["s", ""],
+           ["", "/p"], ["s\0", "/p"], ["s p", "/p"], ["s", "/a-b"], ["s", ["/p"]],
+           ["s", {"p": 1}]]
+    good = [[":1.42", "/org/a11y/atspi/accessible/2147483656"], ["org.a11y.atspi.Registry", "/"],
+            ["app", "/root"]]
+    assert a11y._read("children", [odd + good]) == [tuple(g) for g in good]
+    assert a11y._refs(odd + good) == [tuple(g) for g in good]
+
+
+def test_a_child_listed_many_times_is_one_child():
+    # 300,000 copies of one child made every batch's look ahead scan them all
+    nodes = {("app", "/root"): {"role": 75, "name": "app",
+                                "children": [("app", "/a")] * 5000 + [("app", "/b")]},
+             ("app", "/a"): {**_OWN_BUTTON, "name": "A"},
+             ("app", "/b"): {**_OWN_BUTTON, "name": "B"}}
+    bus = FakeBus(nodes)
+    walk = a11y._Walk(bus, ("app", "/root"), 100)
+    assert list(walk) == [("app", "/root"), ("app", "/a"), ("app", "/b")]
+    assert walk.children(("app", "/root")) == [("app", "/a"), ("app", "/b")]
+
+
+class OneOdd(FakeBus):
+    """A sound tree whose answers to ONE method or property are `reply`:
+    the batched readers past the first (interfaces, then values, then text)
+    are only reached when the calls before them were answered properly."""
+
+    def __init__(self, nodes, what, reply):
+        super().__init__(nodes)
+        self.what, self.reply = what, reply
+
+    def call(self, svc, path, iface, method, *sig):
+        if (sig[2] if method == "Get" else method) == self.what:
+            return self.reply
+        return super().call(svc, path, iface, method, *sig)
+
+    def prop(self, svc, path, iface, name):
+        if name == self.what:
+            return self.reply[0] if self.reply else self.reply
+        return super().prop(svc, path, iface, name)
+
+
+def _form():
+    kids = [("app", p) for p in ("/label", "/entry", "/slider", "/check", "/row", "/doc")]
+    return {
+        ("app", "/root"): {"role": 75, "name": "app", "children": [("app", "/frame")]},
+        ("app", "/frame"): {"role": 23, "name": "Form", "extent": (0, 0, 800, 600),
+                            "states": ALL_STATES, "children": kids, "attrs": {"class": "View"}},
+        ("app", "/label"): {"role": a11y._LABEL_ROLE, "name": "Name", "extent": (5, 5, 40, 20),
+                            "states": ALL_STATES, "children": [],
+                            "relations": [(a11y._REL_LABEL_FOR, [("app", "/entry")])]},
+        ("app", "/entry"): {"role": 79, "name": "", "extent": (60, 5, 200, 20), "text": "typed",
+                            "states": ALL_STATES | {a11y._STATE_EDITABLE, a11y._STATE_FOCUSED},
+                            "ifaces": ["org.a11y.atspi.Text"], "children": [],
+                            "relations": [(a11y._REL_LABELLED_BY, [("app", "/label")])]},
+        ("app", "/slider"): {"role": 51, "name": "Name volume", "extent": (5, 40, 200, 20),
+                             "states": ALL_STATES, "ifaces": ["org.a11y.atspi.Value"],
+                             "cur": 3.0, "min": 0.0, "max": 10.0, "children": []},
+        ("app", "/check"): {"role": 7, "name": "Name it", "extent": (5, 70, 20, 20),
+                            "states": ALL_STATES, "children": []},
+        ("app", "/row"): {"role": 32, "name": "Name row", "extent": (5, 100, 200, 20),
+                          "states": ALL_STATES, "ifaces": ["org.a11y.atspi.Action"],
+                          "children": []},
+        ("app", "/doc"): {"role": 95, "name": "", "extent": (0, 0, 1600, 1200),
+                          "states": ALL_STATES, "children": []},
+    }
+
+
+_ASKED = ["GetChildren", "GetRole", "GetState", "Name", "GetExtents", "GetRoleName",
+          "GetInterfaces", "CharacterCount", "GetText", "CurrentValue", "MinimumValue",
+          "MaximumValue", "GetRelationSet", "GetAttributes", "NActions", "GetName",
+          "ToolkitName", "Version"]
+_ODD_RELATIONS = [[[[1, [["app", ["/entry"]]]]]], [[[1, [["app", {"p": 1}]]]]],
+                  [[[2, [[["app"], "/label"]]]]], [[[1, [["app", "not a path"]]]]],
+                  [[["x", [["app", "/entry"]]]]], [[[float("inf"), [["app", "/entry"]]]]]]
+
+
+@pytest.mark.parametrize("what", _ASKED)
+@pytest.mark.parametrize("reply", _ODD_REPLIES + _ODD_RELATIONS, ids=repr)
+def test_one_malformed_answer_in_a_sound_tree_never_raises_past_a_read(what, reply):
+    # C14 for every reader a read of a window goes through, the ones behind
+    # a well-formed first answer included: nothing but an A11yError may
+    # leave, since that is all a caller of these catches
+    reads = [
+        lambda b: a11y.find_elements(b, "app", "/root", actionable=False),
+        lambda b: a11y.find_elements(b, "app", "/root"),
+        lambda b: a11y.find_elements(b, "app", "/root", name="Name"),
+        lambda b: a11y.find_elements(b, "app", "/root", name="Name", actionable=False),
+        lambda b: a11y.focused_role(b, "app", "/root"),
+        lambda b: a11y.focused_text(b, "app", "/root"),
+        lambda b: a11y.editable_fields(b, "app", "/root"),
+        lambda b: a11y.window_frame(b, "app", "/root", "Form", (800, 600)),
+        lambda b: a11y.window_frame_for(b, "app", "/root", "Form", (800, 600), []),
+    ]
+    for read in reads:
+        bus = OneOdd(_form(), what, reply)
+        bus.toolkits["app"] = "Chromium"  # so the document calibration runs too
+        with contextlib.suppress(a11y.A11yError):
+            read(bus)
+
+
+def test_the_sound_form_reads_whole():
+    # the tree the sweep above damages, undamaged: every reader it means to
+    # reach is reached
+    bus = FakeBus(_form())
+    asked = set()
+    orig = bus.call
+    bus.call = lambda s, p, i, m, *sig: asked.add(sig[2] if m == "Get" else m) or orig(
+        s, p, i, m, *sig)
+    bus.toolkits["app"] = "Chromium"
+    found, _ = a11y.find_elements(bus, "app", "/root", actionable=False)
+    by = {e["path"]: e for e in found}
+    assert by["/entry"]["value"] == "typed" and by["/entry"]["name"] == "Name"
+    assert by["/slider"]["percent"] == 30 and by["/check"]["checked"] is False
+    named, _ = a11y.find_elements(bus, "app", "/root", name="Name")
+    assert [e["path"] for e in named] == ["/entry", "/slider", "/check"]
+    assert a11y.find_elements(bus, "app", "/root", name="Name row")[0][0]["action"] == "click"
+    assert a11y.focused_text(bus, "app", "/root") == ("app", "/entry", 79)
+    assert {"GetInterfaces", "GetText", "GetRelationSet", "GetAttributes", "GetName"} <= asked

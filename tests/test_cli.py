@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_version_sources_agree():
     # RELEASING.md requires bumping pyproject.toml (the PyPI build),
-    # __init__.py (what `hypruse --version` prints), and server.json (the MCP
-    # registry entry); a release cut with only one bumped would report the
-    # previous version forever
+    # __init__.py (what `hypruse --version` prints), server.json (the MCP
+    # registry entry), the skill and the Claude Code plugin; a release cut
+    # with only one bumped would report the previous version forever
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     assert hypruse.__version__ == version
 
@@ -28,6 +28,28 @@ def test_version_sources_agree():
     # the skill ships inside the wheel and names the release it describes
     skill = (ROOT / "skills" / "hypruse" / "SKILL.md").read_text()
     assert f'version: "{version}"' in skill
+    # Claude Code keeps a plugin user on the cached copy until plugin.json's
+    # version changes, so a release that skips it never reaches them
+    plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+    assert plugin["version"] == version
+    # plugin.json overrides a marketplace entry's version, so a version in
+    # the entry could only drift from it
+    market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+    assert [p.get("version") for p in market["plugins"]] == [None]
+
+
+def test_claude_plugin_runs_its_own_locked_source():
+    # Anthropic's plugin directory refuses a PyPI version pin (a release can
+    # gain files after review), so the plugin runs the source it ships with
+    # the dependency versions in the committed uv.lock, and nothing else
+    plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+    server = plugin["mcpServers"]["hypruse"]
+    assert server == {"command": "uv", "args": [
+        "run", "--quiet", "--locked", "--no-dev", "--project", "${CLAUDE_PLUGIN_ROOT}", "hypruse"]}
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    ours = [p for p in lock["package"] if p["name"] == "hypruse"]
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert ours and ours[0]["version"] == version  # a stale lock fails --locked
 
 
 def test_registry_ownership_token_matches_server_name():
@@ -335,6 +357,51 @@ def test_doctor_needs_window_ids_from_hyprland_too(monkeypatch):
     monkeypatch.setattr(hyprctl_mod, "query", lambda what: [{"address": "0xa"}])
     ok, detail = cli._window_capture_note()
     assert ok is True and "0.54" in detail and "crop the screen" in detail
+
+
+@pytest.fixture
+def probe(monkeypatch):
+    """The doctor's screenshot check against fake monitors, recording the
+    region it asks grim for."""
+    from hypruse import screenshot
+
+    asked = []
+    monkeypatch.setattr(screenshot, "capture",
+                        lambda region="", **k: asked.append(region) or (b"x" * 64, {}))
+
+    def with_monitors(monitors):
+        monkeypatch.setattr(hyprctl_mod, "query", lambda what: monitors)
+        return cli._check_screenshot()
+
+    return asked, with_monitors
+
+
+def test_doctor_probes_inside_a_monitor_that_does_not_cover_the_origin(probe):
+    # a laptop panel kept at x=-1920 leaves (0,0) inside no output, and grim
+    # refuses a region there (#12); the probe sits on the monitor instead
+    asked, with_monitors = probe
+    ok, detail = with_monitors([{"name": "eDP-1", "x": -1920, "y": 0, "width": 1920,
+                                 "height": 1080, "scale": 1, "transform": 0,
+                                 "focused": True}])
+    assert ok is True and "eDP-1" in detail
+    assert asked == ["-1920,0,8x8"]
+
+
+def test_doctor_probes_the_focused_monitor(probe):
+    asked, with_monitors = probe
+    with_monitors([
+        {"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 1},
+        {"name": "eDP-1", "x": 2560, "y": 200, "width": 2880, "height": 1800,
+         "scale": 2, "focused": True},
+    ])
+    assert asked == ["2560,200,8x8"]
+
+
+def test_doctor_says_so_when_there_is_no_monitor_to_capture(probe):
+    asked, with_monitors = probe
+    ok, detail = with_monitors([])
+    assert ok is False and "no active monitor" in detail
+    assert asked == []
 
 
 def test_doctor_does_not_vouch_for_window_ids_it_could_not_see(monkeypatch):

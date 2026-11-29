@@ -4,7 +4,7 @@
 
 **Your AI agent works in apps on its own Hyprland workspaces while you keep working on yours.** hypruse is an [MCP](https://modelcontextprotocol.io) server, a set of shell verbs and an agent skill that give an agent the desktop you already have: the window tree, screenshots, clicks on controls by name, a mouse and a keyboard. It runs on stock [Hyprland](https://hypr.land) and on Omarchy, with no compositor plugin, no root, no portals, no ydotool daemon and no X11.
 
-![Claude reading the desktop over IPC, switching to btop on another workspace, and reporting back](https://raw.githubusercontent.com/IlyasKhallouki/hypruse/main/assets/demo.gif)
+![An animation: you keep typing notes on workspace 1 and ask your agent to turn on Do Not Disturb and set your status to Heads down; the agent opens Settings on its own workspace 99, out of your sight, ticks the box and types the status through the accessibility tree while your cursor and focus stay untouched, then reports back](https://raw.githubusercontent.com/IlyasKhallouki/hypruse/main/assets/demo.gif)
 
 ## Quick start
 
@@ -65,6 +65,64 @@ the official [MCP registry](https://registry.modelcontextprotocol.io) as
 install it from there.
 
 **Read-only mode:** set `HYPRUSE_READONLY=1` in the server config to expose only the observation tools (`desktop`, `screenshot`, `zoom`, `ui`, `marks`, `binds`, `wait_for`). The agent can see and narrate but cannot click, type, or launch. A good first week.
+
+### Claude Code plugin
+
+The plugin holds the MCP server and the agent skill. Add this repository as a plugin marketplace, then install the plugin from it:
+
+```sh
+claude plugin marketplace add IlyasKhallouki/hypruse
+claude plugin install hypruse@hypruse
+```
+
+Inside a session, `/plugin marketplace add IlyasKhallouki/hypruse` and `/plugin install hypruse@hypruse` do the same. The plugin starts its server from its own copy of the source with `uv run --locked`, so it runs exactly the code the plugin ships, with the dependency versions in the committed `uv.lock`. It needs [uv](https://docs.astral.sh/uv/) even when hypruse is installed another way, and the first start takes a few seconds while uv sets up a virtual environment inside the plugin's folder. If you registered hypruse earlier with `hypruse init` or `claude mcp add`, run `claude mcp remove -s user hypruse` first, or Claude Code lists every tool twice. For the same reason, remove the `~/.claude/skills/hypruse` link if `hypruse skill install` made one. After a release, `claude plugin update hypruse@hypruse` fetches the new version.
+
+The plugin works in Claude Code on a Linux machine running Hyprland. Cowork starts the server only when the session runs on your own computer, and hypruse has not been tested there. Chat on claude.ai (on the web, in the desktop app and on mobile) loads the skill but never starts the server, so the plugin has nothing to drive there. macOS and Windows are not supported.
+
+What the plugin runs and sends: it has no hooks, and its one program is the MCP server above. On first start, uv installs the dependency versions locked in `uv.lock` from PyPI into a virtual environment in the plugin's folder; hypruse itself runs from the plugin's own source. After that the server talks only to local sockets (Hyprland's IPC, the Wayland display and the accessibility bus), makes no network connections and has no telemetry. It runs the desktop tools listed under Requirements (`hyprctl`, `grim`, `wtype` and `busctl`, plus ImageMagick for `marks` and `wl-clipboard` for the opt-in clipboard tool), and `launch` runs the command the agent gives it through Hyprland's `exec`. Screenshots, window titles and control names go only to your own Claude session, as tool results; [Security model](#security-model) lists what stays on disk, and [PRIVACY.md](PRIVACY.md) says the same in short. The skill's `allowed-tools` let Claude run the read-only shell verbs (`hypruse doctor`, `desktop`, `screenshot`, `zoom`, `ui`, `marks`, `binds`, `wait_for` and `--help`) and its Read tool, which opens the screenshot files, without a prompt. The shell verbs need hypruse on `PATH`; the plugin's MCP tools and every verb that clicks, types or launches still ask unless you allow them.
+
+Things to ask once it is installed:
+
+- *"Use hypruse to list the windows on each of my workspaces."*
+- *"Take a screenshot of my screen and tell me which apps are open."*
+- *"Switch to the workspace where btop is running and tell me which process is using the most CPU."*
+
+### Nix
+
+The repository is a flake for x86_64-linux and aarch64-linux. To try it without installing anything:
+
+```sh
+nix run github:IlyasKhallouki/hypruse -- doctor
+```
+
+Install it before you run `hypruse init`. `init` registers the `hypruse` it finds on `PATH`, and a `nix run` copy is not on it, so `init` would fall back to `uvx`. For a quick install, run `nix profile add github:IlyasKhallouki/hypruse` (older Nix calls it `nix profile install`). In a flake:
+
+```nix
+{
+  inputs.hypruse = {
+    url = "github:IlyasKhallouki/hypruse";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+}
+```
+
+Then add `inputs.hypruse.packages.${pkgs.stdenv.hostPlatform.system}.default` to `environment.systemPackages` or `home.packages`, or add `inputs.hypruse.overlays.default` to `nixpkgs.overlays` and use `pkgs.hypruse`.
+
+With Home Manager, import the module instead:
+
+```nix
+{
+  imports = [ inputs.hypruse.homeModules.default ];
+  programs.hypruse.enable = true;
+  programs.hypruse.env.HYPRUSE_BACKGROUND = "1"; # optional, the server's environment
+  programs.mcp.enable = true;
+  programs.claude-code.enableMcpIntegration = true; # if Home Manager manages Claude Code
+}
+```
+
+The module installs hypruse and adds it to `programs.mcp.servers`, the shared list of MCP servers that Home Manager's Claude Code module and other client modules read. On a Home Manager release without `programs.mcp`, the module only installs the package. If Home Manager does not manage your client, register the installed binary by hand: `claude mcp add -s user hypruse -- "$(command -v hypruse)"`.
+
+The package wrapper appends grim, wtype, wl-clipboard, ImageMagick and systemd's `busctl` to the end of `PATH`, so the copies your session already has take precedence. It leaves out `hyprctl`, which has to match the running compositor, so hypruse uses the one your Hyprland session provides. If a client starts hypruse without that `PATH`, `hypruse.override { withHyprctl = true; }` appends nixpkgs' `hyprctl` as a last resort.
 
 ### On Omarchy
 
@@ -416,6 +474,8 @@ uv run python scripts/e2e_input.py             # supervised: takes the seat ~10s
 The background suite opens yad forms on the agent's workspaces, drives them in the background, and checks after every step that your active window, workspace and cursor are exactly as they were, so leave the mouse and keyboard alone while it runs. It also checks Hyprland's own events, which hold even while you work: no window it opened ever takes focus, and no agent workspace is switched to.
 
 The input e2e is deliberately manual: it borrows your cursor and keyboard, counts down, proves click/scroll/type delivery by reading the target terminal's screen back over kitty remote control, and restores your focus.
+
+`scripts/vm/` builds an Omarchy test VM, and its scripts run only when you start them yourself: `fetch` downloads the Omarchy ISO from iso.omarchy.org and its signing key from GitHub, `shell --bootstrap` serves a setup script to the VM on 127.0.0.1 until ssh works, and `check` installs hypruse from the AUR inside the VM. [scripts/vm/README.md](scripts/vm/README.md) has the details. The plugin never runs anything under `scripts/`.
 
 ## Roadmap
 

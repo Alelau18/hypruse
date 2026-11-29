@@ -18,12 +18,24 @@ accounts/credentials; the rest is automated.
 
 ## Cutting a release
 
-1. Bump the version in ALL THREE of `pyproject.toml` (`version`, feeds the
+1. Bump the version in ALL of `pyproject.toml` (`version`, feeds the
    PyPI/tag build), `src/hypruse/__init__.py` (`__version__`, feeds
-   `hypruse --version`), and `server.json` (`version` *and*
-   `packages[0].version`, the MCP registry entry); a test guards that they
-   agree. Move the CHANGELOG `[Unreleased]` entries under the new version.
-2. Tag and push:
+   `hypruse --version`), `server.json` (`version` *and*
+   `packages[0].version`, the MCP registry entry), `skills/hypruse/SKILL.md`
+   (`metadata.version`) and `.claude-plugin/plugin.json` (`version`, the
+   Claude Code plugin: users get a new copy only when it changes); tests
+   guard that they agree. Run `uv lock`: the plugin starts its server with
+   `uv run --locked` from its own source, so a lock that doesn't match
+   `pyproject.toml` stops it starting (CI runs `uv lock --check`). Move the
+   CHANGELOG `[Unreleased]` entries under the new version.
+2. Push `main` and wait for CI to pass on it:
+   ```sh
+   git push origin main
+   gh run list --branch main --limit 1
+   ```
+   The plugin's own marketplace reads `main`, and the plugin runs its own
+   source with the locked dependencies, so nothing on `main` waits on PyPI.
+3. Tag and push the tag:
    ```sh
    git tag -a v0.1.0 -m "v0.1.0"
    git push origin v0.1.0
@@ -31,7 +43,7 @@ accounts/credentials; the rest is automated.
    The `release` workflow builds, publishes to PyPI via OIDC, publishes
    `server.json` to the MCP registry (also OIDC, after waiting for the
    release to land on PyPI), and cuts a GitHub release with the artifacts.
-3. Verify: `uvx hypruse --version`, and the registry entry:
+4. Verify: `uvx hypruse==0.1.0 --version`, and the registry entry:
    ```sh
    curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.IlyasKhallouki/hypruse"
    ```

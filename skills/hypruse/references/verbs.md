@@ -225,7 +225,7 @@ an entry or a spinner's number, `percent` a slider's position, `checked` a
 box or toggle. Password fields never report contents and many dropdowns
 expose no value, so screenshot when a rendered value matters. Indices go
 stale after any change; re-read before using one. A very large tree stops
-after 2000 elements and says so; a name filter reads the same elements, so
+after 6000 elements and says so; a name filter reads the same elements, so
 it does not get further. When no control matches a name, a named element
 of another role that has an accessibility action (a web app's list row) is
 listed with that action's name, as `action=`.
@@ -560,11 +560,19 @@ whichever window has the focus, so there the focus is read again right
 before it, the result says so (the second line), and a focus that moved
 since the check is refused.
 
-`close_window` waits up to 1 s for the compositor to confirm; an app that
-prompts instead says so:
+An `ADDR` that names no open window is refused with exit 1, in a dry run too:
 
 ```
-asked 0x55a4479a1200 to close, but it is still open after 1s (it may be prompting to save)
+hypruse: error: window '0x55a4479a1200' not found, call desktop() for current addresses (or pass class:REGEX, title:REGEX or pid:N, resolved when called)
+```
+
+`close_window` waits up to 1 s for the compositor to confirm. A window still
+open by then may be slow to close or asking to save, so read `desktop`
+before closing it again. Addresses get reused, and a second close can hit
+another window:
+
+```
+asked 0x55a4479a1200 to close; it was still open 1s later. It may still be closing, or be asking to save. Read desktop() before closing it again: addresses get reused, so a stale one can name another window
 ```
 
 Exit codes: 0, 1, 2, 3.

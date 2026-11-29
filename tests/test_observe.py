@@ -121,7 +121,9 @@ def test_hypr_targetless_fullscreen_honors_seat_guard(monkeypatch):
     # an address-targeted action names its window, so it is not seat-gated
     srv.trust._seat.update(cursor=(1, 1), active="0xa")
     focused = {"address": "0xb"}
-    monkeypatch.setattr(srv.hyprctl, "query", lambda cmd: focused)
+    named = {"address": "0xabc", "class": "kitty", "workspace": {"id": 1}}
+    monkeypatch.setattr(srv.hyprctl, "query",
+                        lambda cmd: [named] if cmd == "clients" else focused)
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: focused.update(
         address=a[1].removeprefix("address:")) if a[0] == "focuswindow" else None)
     out = srv.hypr("fullscreen", target="0xabc")
@@ -437,7 +439,10 @@ def test_a_hypr_focus_whose_screenshot_times_out_reports_the_focus(monkeypatch):
     # the mined case: grim timed out on a sleeping monitor after the focus
     # had landed, and the tool reported an error
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
-    monkeypatch.setattr(srv.trust, "guard_window", lambda t: None)
+    # hypr looks its target up among the open windows before it acts
+    monkeypatch.setattr(
+        srv.hyprctl, "query",
+        lambda cmd: [{"address": "0xa"}] if cmd == "clients" else {"address": "0xa"})
     monkeypatch.setattr(srv.trust, "remember_seat", lambda: None)
     sent = []
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: sent.append(a))
@@ -484,7 +489,9 @@ def test_fullscreen_of_a_target_needs_the_focus_to_have_landed(monkeypatch):
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
     sent = []
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: sent.append(a))
-    monkeypatch.setattr(srv.hyprctl, "query", lambda cmd: {"address": "0xother"})
+    monkeypatch.setattr(srv.hyprctl, "query",
+                        lambda cmd: [{"address": "0xabc"}] if cmd == "clients"
+                        else {"address": "0xother"})
     with pytest.raises(srv.trust.TrustError, match="did not move to 0xabc"):
         srv.hypr("fullscreen", target="0xabc")
     assert ("fullscreen", "0") not in sent

@@ -2246,9 +2246,14 @@ def _close_and_confirm(target: str) -> str:
             # turn a (probably successful) close into a tool error
             return f"asked {target} to close (event socket dropped before confirming)"
     if hit is None:
+        # a fact about the moment the wait ended, not a settled state: slow
+        # apps (browsers, Electron) often close a moment later, and a blind
+        # retry by address can close another window that reused it (#11)
         return (
-            f"asked {target} to close, but it is still open after "
-            f"{_CLOSE_WAIT_S:.0f}s (it may be prompting to save)"
+            f"asked {target} to close; it was still open {_CLOSE_WAIT_S:.0f}s later. "
+            "It may still be closing, or be asking to save. Read desktop() before "
+            "closing it again: addresses get reused, so a stale one can name "
+            "another window"
         )
     return f"closed {target}"
 
@@ -2284,11 +2289,6 @@ def hypr(action: str, target: str = "", workspace: str = "", then: str = "none")
     safety.touch(f"hypr:{action}")
     _check_then(then)
     target = _select(target.strip()) if hyprctl.is_selector(target) else _bare(target)
-    if target and journal.enabled():
-        # which window a bare address is, for replay: a selector was noted
-        # when it resolved, but an address never goes through _resolve_window
-        with contextlib.suppress(Exception):
-            journal.note_target(_client_by_address(_addr(target).removeprefix("address:")))
     _note_clients()  # what wait_for(window_open) counts as already there
     workspace = workspace.strip()
     # every argument is checked before any guard runs and before anything
@@ -2308,7 +2308,7 @@ def hypr(action: str, target: str = "", workspace: str = "", then: str = "none")
     if action in ("focus_window", "move_window", "close_window") or (
         target and action in ("fullscreen", "toggle_floating")
     ):
-        _addr(target)  # the branches below re-derive it; this is the check
+        _addr(target)  # the shape; that the window exists is checked below
     if bg.mode() == bg.GUARANTEE:
         # what changes the human's view; the rest is confined to the agent's
         # windows by the guarantee's scope
@@ -2334,7 +2334,13 @@ def hypr(action: str, target: str = "", workspace: str = "", then: str = "none")
         trust.guard_seat()
     active = None
     if target and action != "workspace":
-        trust.guard_window(target)
+        # Hyprland matches an address as an exact lowercase string and
+        # answers "ok" when it matches no window: float, move and close then
+        # do nothing, and this tool would report that they happened (#11).
+        # So the window is looked up here, by the name Hyprland gives it,
+        # and above the dry-run return so a rehearsal refuses it too.
+        target = target.lower()
+        trust.guard_client(_resolve_window(target))
     elif not target and action in ("fullscreen", "toggle_floating"):
         trust.guard_seat()
         # fails closed: an unreadable compositor is not "nothing focused"
@@ -3215,10 +3221,11 @@ def _step_expected_signatures(step: dict[str, Any]) -> set[str]:
     action = step.get("action", "")
     if action == "workspace":
         return {f"workspace:{step.get('workspace', '')}"}
+    # hypr acts on the lowercase address, so that is what the event names
     if action == "move_window":
-        return {f"movewindow:{step.get('target', '')}"}
+        return {f"movewindow:{str(step.get('target', '')).lower()}"}
     if action == "close_window":
-        return {f"closewindow:{step.get('target', '')}"}
+        return {f"closewindow:{str(step.get('target', '')).lower()}"}
     return set()  # focus_window/fullscreen/floating cause only unwatched focus churn
 
 

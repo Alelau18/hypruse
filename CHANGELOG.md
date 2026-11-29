@@ -449,6 +449,35 @@ All notable changes to this project are documented here. The format follows
   finds it is the monitor layout's top-left corner, not (0, 0), and a
   layout with no monitor at that corner is refused rather than guessed.
 
+### Merged from upstream
+- **Upstream 0.14.0 to 0.15.2**, listed below under their own versions:
+  the accessibility walk read in batches and its 6000-element budget,
+  `hypr` refusing an address that names no open window, Chromium's web
+  controls on scaled displays and `doctor`'s screenshot probe. `hypr`
+  looks its window up through the fork's selector resolver, so that
+  refusal ends with the selector hint ("or pass class:REGEX, title:REGEX
+  or pid:N, resolved when called").
+- **The ownership check holds in the batched walk.** Upstream's walk asks
+  an object for its name, role, children and states ahead of its turn, in
+  one round trip with the next objects on the stack, so a check made at an
+  object's turn would come after the call. A child list is cut down to the
+  objects the window's app owns as it is read, before the stack or the
+  next batch see it, and the walk writes no call to an object on another
+  app's connection, whoever asks it for one.
+- **The batched readers take a malformed reply as "not there"**, as the
+  one-call readers do. An infinite role number, state word, extent or
+  character count raised `OverflowError` out of `ui` and `click_ui`, past
+  every caller's handler.
+- **A reference an app lists is used only when it can be written into a
+  call.** A child, frame or label target has to be a service name and an
+  object path, as strings. A label whose target's path was a list raised
+  `TypeError` out of a name search (in the fork before the merge too), and
+  a path the bus refuses made it close hypruse's connection, failing the
+  batch and any other read on it. A child listed many times is read once:
+  300,000 copies of one made every batch scan them all.
+- `hypr` notes its target for the journal once, where it looks the window
+  up, instead of a second time before its argument checks.
+
 ### Not changed
 - Known gaps from the audit, accepted and now listed in the README's
   security model: a foreground key press puts the key name on `wtype`'s
@@ -470,6 +499,116 @@ All notable changes to this project are documented here. The format follows
   dropped: Hyprland's `focuswindow` also raises the window and warps the
   cursor to its middle, so it would move the human's cursor, and it could
   refocus a window the human had already left during the wait.
+
+## [0.15.2] - 2026-11-24
+
+### Fixed
+
+- `hypr` refuses an address that names no open window, in a dry run too
+  (#11, reported by @Corythebeast7). Hyprland answers "ok" when an address
+  matches nothing, so `move_window`, `toggle_floating` and `close_window`
+  on a closed window did nothing and reported success. `hypr` also sends
+  addresses in lowercase, the only form Hyprland matches, so an address
+  written in uppercase reaches its window instead of matching nothing.
+- When a window is still open after `close_window`'s 1 s wait, the message
+  says it may still be closing or asking to save, and to read `desktop`
+  before closing it again, since a reused address can name another window
+  (#11). It used to say only that the window might be prompting to save.
+- `doctor`'s screenshot check no longer fails when no monitor covers (0,0),
+  as with a laptop panel kept at x=-1920 (#12, reported by @iolo53435343).
+  It probes the focused monitor's top-left corner instead.
+
+## [0.15.1] - 2026-11-15
+
+### Fixed
+
+- `ui`, `click_ui` and `marks` map Chromium web controls to logical
+  coordinates on scaled displays (#10, thanks @Connorbelez). Chromium can
+  report page controls in physical pixels while its browser controls are
+  already logical; only the web subtree is converted, using its native
+  container's geometry.
+
+### Changed
+
+- Accessibility form reads batch editable-state queries for text fields,
+  removing a separate D-Bus round trip per field (#10). Password contents
+  remain excluded from value reads.
+
+## [0.15.0] - 2026-11-10
+
+### Changed
+
+- `ui`, `marks`, `click_ui` and the checks before typing read an app's
+  accessibility tree 3 to 6 times faster than 0.14.1, with the same
+  results. Reading a whole tree took 4.66 s and now takes 0.93 s on a GTK 3
+  list of 4,500 objects, 0.49 s and now 0.18 s on a GTK 4 window, and
+  0.49 s and now 0.085 s on a Qt 6 one. The walk asks for the next
+  objects' names, roles and children in batches, one round trip each; the
+  details of the controls it returns (states, position, role name, value)
+  come in batches too; and the D-Bus client reads and writes its messages
+  without the generic codec. It does not use the toolkit's AT-SPI cache:
+  GTK 4's can list a hidden widget where a newly shown password field is,
+  so every check reads the live tree.
+- A walk reads up to 6000 elements, up from 2000, so a large list is read
+  to its end and `ui` finds the controls after it. The checks before typing
+  see three times as much of a large app.
+- The Claude Code plugin runs hypruse from its own copy of the source with
+  `uv run --locked`, using the dependency versions in the committed
+  `uv.lock`. Anthropic's plugin directory refuses a PyPI version pin like
+  `uvx hypruse==0.14.1`, because a release can gain files after review.
+- `uv.lock` moves to mcp 2.3.0, so plugin users run the current SDK. CI
+  checks that the lock matches `pyproject.toml` and also tests the oldest
+  mcp 1 hypruse allows.
+
+### Fixed
+
+- A slider or spin button that reports NaN or infinity no longer fails
+  `ui` and `click_ui`; it is listed without a percent.
+
+### Added
+
+- An icon for the plugin's directory listing (`assets/icon.png`).
+
+## [0.14.1] - 2026-11-09
+
+### Fixed
+
+- The Nix flake builds again. Its source left out the plugin manifests
+  that the version tests read, so `nix build` and `nix run` failed their
+  tests at 0.14.0.
+
+### Changed
+
+- The Claude Code plugin starts its server as `uvx hypruse==<version>`, the
+  release its skill describes, instead of preferring an installed `hypruse`
+  through `sh -c`. Anthropic's plugin directory refuses an unpinned uvx and
+  an inline `sh -c` program. The plugin now needs uv even when
+  hypruse is installed another way.
+
+### Added
+
+- `PRIVACY.md`, and the directory listing fields in `plugin.json`
+  (documentation, support and privacy links).
+
+## [0.14.0] - 2026-11-09
+
+### Added
+
+- A Claude Code plugin. `claude plugin marketplace add IlyasKhallouki/hypruse`
+  and then `claude plugin install hypruse@hypruse` install the MCP server
+  and the agent skill together. The server runs the installed `hypruse`
+  when one is on `PATH` and `uvx hypruse` otherwise, the same rule
+  `hypruse init` follows.
+- A Nix flake for x86_64-linux and aarch64-linux: `nix run
+  github:IlyasKhallouki/hypruse`, a package built against nixpkgs' own mcp,
+  an overlay and a Home Manager module that adds hypruse to
+  `programs.mcp.servers`. See [Nix](README.md#nix).
+- A computer-use provider for Hermes Agent in `integrations/hermes/`. With
+  `computer_use.backend: hypruse`, Hermes' `computer_use` tool captures
+  windows as numbered accessibility controls, presses them and types into
+  them in the background, and passes hypruse's refusals to the model
+  unchanged. It runs the hypruse CLI and installs nothing into Hermes'
+  environment.
 
 ## [0.13.1] - 2026-11-08
 

@@ -96,7 +96,6 @@ def desk(monkeypatch):
             active[0] = next(c for c in CLIENTS if f"address:{c['address']}" == a[1])
 
     monkeypatch.setattr(srv.hyprctl, "dispatch", dispatch)
-    monkeypatch.setattr(srv.trust, "guard_window", lambda t: None)
     monkeypatch.setattr(srv.trust, "remember_seat", lambda: None)
     monkeypatch.setattr(srv.time, "sleep", lambda s: None)
     return sent
@@ -196,11 +195,11 @@ def test_a_window_the_agent_saw_or_launched_has_no_note(unseen_desk, monkeypatch
 
 
 def test_a_note_never_reaches_a_later_call(unseen_desk, monkeypatch):
-    monkeypatch.setattr(srv.trust, "guard_window", lambda t: (_ for _ in ()).throw(
+    monkeypatch.setattr(srv.trust, "guard_client", lambda c: (_ for _ in ()).throw(
         srv.trust.TrustError("outside the scope")))
     with pytest.raises(srv.trust.TrustError):
         srv.hypr("close_window", target="class:streetfighter")  # set the note, then refused
-    monkeypatch.setattr(srv.trust, "guard_window", lambda t: None)
+    monkeypatch.setattr(srv.trust, "guard_client", lambda c: None)
     assert UNSEEN not in str(srv.hypr("workspace", workspace="2"))
 
 
@@ -238,7 +237,7 @@ def test_a_sequence_notes_a_new_window_once(decoy):
 
 
 def test_a_step_refused_after_its_selector_resolved_still_notes_it(decoy, monkeypatch):
-    monkeypatch.setattr(srv.trust, "guard_window", lambda t: (_ for _ in ()).throw(
+    monkeypatch.setattr(srv.trust, "guard_client", lambda c: (_ for _ in ()).throw(
         srv.trust.TrustError("outside the scope")))
     out = str(srv.sequence([{"op": "hypr", "action": "close_window", "target": "title:^htop$"}],
                            stop_on_change=False, then="none"))
