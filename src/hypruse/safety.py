@@ -13,8 +13,9 @@ shows a red indicator while an agent has hands on the desktop, and its
 click action (or a Hyprland keybind) runs `pkill -f hypruse`: the
 process dies mid-action at worst, never holding a button down, because
 a click's press/release pair is sent inside one tool call and the SIGTERM
-path runs registered cleanups (on_shutdown) that release anything a
-drag, a long click or a `pointer down` still holds.
+path runs registered cleanups (on_shutdown) that release anything still
+held: a drag's or a long click's button, a `pointer down` waiting for its
+`up`, or modifier keys held through a click.
 """
 
 from __future__ import annotations

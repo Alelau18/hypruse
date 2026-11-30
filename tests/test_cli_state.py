@@ -18,6 +18,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(trust, "_seat", {"cursor": None, "active": None})
     monkeypatch.setattr(srv, "_last_marks", {})
     monkeypatch.setattr(cli_state, "_flags", {})
+    monkeypatch.setattr(cli_state, "_restored", {})  # what an earlier test's restore loaded
     yield
     trust._owned.clear()
 
@@ -151,18 +152,18 @@ def test_restore_marks_rejects_malformed_items():
 
 
 def test_a_flag_this_process_did_not_change_keeps_the_files_value():
-    # a long wait_for restored the flags, a `pointer up` cleared the hold
-    # meanwhile; the wait's save must not write the stale hold back
-    cli_state.set_flag("held_button", "left")
+    # a long wait_for restored the flags, another verb changed one meanwhile;
+    # the wait's save must not write the stale value back
+    cli_state.set_flag("marking_installed", True)
     cli_state.save()
     cli_state.restore()  # the waiting verb starts
     on_disk = json.loads(cli_state.path().read_text())
-    on_disk["flags"]["held_button"] = None  # another verb released it
+    on_disk["flags"]["marking_installed"] = False  # another verb changed it
     cli_state.path().write_text(json.dumps(on_disk))
     cli_state.set_flag("known_clients", ["0xa#1"])  # what the wait itself changed
     cli_state.save()
     flags = json.loads(cli_state.path().read_text())["flags"]
-    assert flags["held_button"] is None and flags["known_clients"] == ["0xa#1"]
+    assert flags["marking_installed"] is False and flags["known_clients"] == ["0xa#1"]
 
 
 def test_each_compositor_instance_keeps_its_own_file(monkeypatch):
@@ -237,3 +238,45 @@ def test_a_stop_clears_the_pending_launches_in_the_file(monkeypatch):
     saved = json.loads(cli_state.path().read_text())["trust"]["launches"]
     assert saved and all(e["pending_until"] == 0.0 for e in saved.values())
     trust._launches.clear()
+
+
+def test_two_compositor_instances_keep_their_own_state(monkeypatch):
+    """A verb against a second Hyprland (a nested session, another seat)
+    must not erase the first one's marks, owned set or strict baseline:
+    with one shared file the last writer won and guard_seat failed open."""
+    _remember_everything()
+    cli_state.save()
+
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig-b")
+    trust._owned.clear()
+    trust._seat.update(cursor=None, active=None)
+    srv._last_marks = {}
+    cli_state._flags = {}
+    cli_state.restore()
+    assert trust.owned() == set() and srv.marks_state() == {}  # nothing of sig-a leaks
+    trust._owned.add("0xccc#9")
+    trust._seat.update(cursor=(1, 2), active="0xccc#9")
+    cli_state.save()
+
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig-a")
+    trust._owned.clear()
+    trust._seat.update(cursor=None, active=None)
+    srv._last_marks = {}
+    cli_state._flags = {}
+    cli_state.restore()
+    assert trust.owned() == {AAA, BBB}
+    assert trust._seat == {"cursor": (640, 480), "active": AAA}
+    assert srv.marks_state() == MARKS
+    assert cli_state.flag("marking_installed") is True
+
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig-b")
+    cli_state.restore()
+    assert trust.owned() == {"0xccc#9"}
+    assert trust._seat == {"cursor": (1, 2), "active": "0xccc#9"}
+
+
+def test_an_instance_signature_cannot_steer_the_state_path(monkeypatch):
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "../../etc/x")
+    p = cli_state.path()
+    assert p.parent == cli_state._dir()
+    assert "/" not in p.name  # dots inside one file name are not a path

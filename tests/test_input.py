@@ -1,3 +1,6 @@
+import math
+from itertools import pairwise
+
 import pytest
 
 from hypruse import input as hinput
@@ -17,6 +20,23 @@ def test_parse_combo_bare_modifier_tap():
 
 def test_parse_combo_passes_unknown_keysyms_through():
     assert hinput.parse_combo("XF86AudioPlay") == ([], "XF86AudioPlay")
+
+
+def test_parse_combo_accepts_keysym_names_and_single_characters():
+    for name in ("XF86AudioPlay", "Page_Up", "KP_Add", "F5"):
+        assert hinput.parse_combo(name) == ([], name)
+    assert hinput.parse_combo("f5") == ([], "F5")
+    assert hinput.parse_combo("ctrl+shift+t") == (["ctrl", "shift"], "t")
+    assert hinput.parse_combo("super") == (["logo"], None)
+    assert hinput.parse_combo(";") == ([], ";")
+    assert hinput.parse_combo("ctrl+/") == (["ctrl"], "/")
+
+
+@pytest.mark.parametrize("combo", ["ctrl+x/--batch;dispatch exec true", "x;y", "Return;", "a b",
+                                   "code:10", "x/hyprpaper"])
+def test_parse_combo_refuses_a_key_that_is_not_a_keysym_name(combo):
+    with pytest.raises(hinput.InputError, match="is not a key name"):
+        hinput.parse_combo(combo)
 
 
 def test_parse_combo_rejects_garbage():
@@ -74,11 +94,13 @@ class FakeVP:
 
     def __init__(self):
         self.events = []
+        self.nudges = []
 
     def button(self, button, state):
         self.events.append((button, state))
 
-    def nudge(self, direction=1):
+    def nudge(self, direction=1):  # move() follows each warp with one
+        self.nudges.append(direction)
         self.events.append("nudge" if direction == 1 else ("nudge", direction))
 
     def move_to(self, x, y, origin=None):
@@ -98,8 +120,8 @@ def test_drag_tracks_and_clears_held_button(monkeypatch):
 
     assert vp.events == [("left", PRESSED), ("left", RELEASED)]
     assert hinput._held_button is None
-    assert len(seen) == 13  # the initial placement move + 12 path moves
-    assert seen[1:] == ["left"] * 12  # tracked through the whole hold
+    assert len(seen) == 1 + hinput.DRAG_MIN_STEPS  # the placement move + the path
+    assert seen[1:] == ["left"] * hinput.DRAG_MIN_STEPS  # tracked through the whole hold
 
 
 def test_concurrent_drags_never_interleave(monkeypatch):
@@ -198,9 +220,10 @@ def test_every_drag_step_is_warp_plus_motion_and_ends_on_target(seat):
         ("warp", "0", "10"), "nudge",
         ("left", RELEASED),
     ]
-    # the path is paced over the duration: 3 pauses of 100 ms after the press
+    # the path is paced over the duration: 3 pauses of 100 ms, between the
+    # holds after the press and before the release
     pauses = [e[1] for e in seat.events if isinstance(e, tuple) and e[0] == "sleep"]
-    assert pauses[-3:] == [pytest.approx(0.1)] * 3
+    assert pauses[-5:] == [hinput.DRAG_HOLD_S, *[pytest.approx(0.1)] * 3, hinput.DRAG_HOLD_S]
 
 
 def test_a_drag_ends_exactly_at_its_target(monkeypatch):
@@ -281,7 +304,7 @@ class _Pointer:
     def __init__(self, log):
         self.log = log
 
-    def click(self, button, double=False):
+    def click(self, button, count=1):
         self.log.append(("click", button))
 
     def button(self, button, state):
@@ -316,7 +339,7 @@ def test_a_refusal_at_delivery_sends_no_event(pointer_log, deliver):
     with pytest.raises(RuntimeError, match="mapped over"):
         deliver(_refuse)
     assert pointer_log == [("move", 5, 6)]  # the cursor went there, nothing was pressed
-    assert hinput.held_button() is None
+    assert hinput.held_down() is None
 
 
 def test_a_drop_refused_at_delivery_is_released_back_where_it_started(pointer_log):
@@ -324,7 +347,7 @@ def test_a_drop_refused_at_delivery_is_released_back_where_it_started(pointer_lo
         hinput.drag(1, 2, 9, 9, steps=2, drop_check=_refuse)
     assert pointer_log[-2:] == [("move", 1, 2), ("button", "left", hinput.RELEASED)]
     assert ("button", "left", hinput.PRESSED) in pointer_log
-    assert hinput.held_button() is None  # never left held
+    assert hinput.held_down() is None  # never left held
 
 
 def test_a_drop_that_passes_is_released_at_the_target(pointer_log):
@@ -332,8 +355,15 @@ def test_a_drop_that_passes_is_released_at_the_target(pointer_log):
     assert pointer_log[-2:] == [("move", 9, 9), ("button", "left", hinput.RELEASED)]
 
 
+def _holding_left(monkeypatch):
+    """A `pointer down` of the left button, as button_down leaves it."""
+    monkeypatch.setattr(hinput, "_held_button", "left")
+    monkeypatch.setattr(hinput, "_down", "left")
+
+
 def test_a_release_refused_at_the_point_goes_back_before_releasing(pointer_log, monkeypatch):
     # review of d30e11c: pointer up at a point is the drop of a paced drag
+    _holding_left(monkeypatch)
     monkeypatch.setattr(hinput.hyprctl, "cursor_pos", lambda: (40, 50))
     with pytest.raises(RuntimeError, match="mapped over"):
         hinput.button_up(5, 6, precheck=_refuse)
@@ -344,10 +374,11 @@ def test_a_release_with_no_known_way_back_is_refused_before_moving(pointer_log, 
     def unreadable():
         raise hinput.hyprctl.HyprctlError("no compositor")
 
+    _holding_left(monkeypatch)
     monkeypatch.setattr(hinput.hyprctl, "cursor_pos", unreadable)
     with pytest.raises(hinput.InputError, match="nothing was released"):
         hinput.button_up(5, 6, precheck=lambda: None)
-    assert pointer_log == []
+    assert pointer_log == [] and hinput.held_down() == "left"
 
 
 def test_a_cancelled_drop_that_cannot_go_back_says_where_it_was_released(pointer_log,
@@ -364,7 +395,7 @@ def test_a_cancelled_drop_that_cannot_go_back_says_where_it_was_released(pointer
     with pytest.raises(hinput.InputError, match="released at the drop point"):
         hinput.drag(1, 2, 9, 9, steps=2, drop_check=_refuse)
     assert pointer_log[-1] == ("button", "left", hinput.RELEASED)
-    assert hinput.held_button() is None
+    assert hinput.held_down() is None
 
 
 def _seats(monkeypatch, names, wanted):
@@ -452,3 +483,176 @@ def test_a_named_seat_on_an_l_shaped_layout_is_not_moved_at_all(monkeypatch):
     with pytest.raises(hinput.InputError, match="cannot be known"):
         hinput.move(100, 300)
     assert motion == [] and dispatched == []
+
+
+# --- drag pacing ---------------------------------------------------------------
+
+EPS = 1e-9  # float sums of the step interval are not exact
+
+
+class Clock:
+    """time.monotonic and time.sleep for a drag, without real waiting: the
+    clock advances only when the drag sleeps or a move costs time. Every
+    sleep records the held button, which is what a SIGTERM landing in that
+    wait would see."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []  # (started at, held button)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.sleeps.append((self.now, hinput._held_button))
+        self.now += seconds
+
+
+def _timed_drag(monkeypatch, x1, y1, x2, y2, move_cost=0.0):
+    """Run a real drag on fakes; return its events as (kind, time, point)."""
+    from hypruse.wire import PRESSED
+
+    clock = Clock()
+    events = []
+
+    class TimedVP(FakeVP):
+        def button(self, button, state):
+            super().button(button, state)
+            events.append(("press" if state == PRESSED else "release", clock.now, None))
+
+    def move(x, y):
+        events.append(("move", clock.now, (x, y)))
+        clock.now += move_cost
+
+    monkeypatch.setattr(hinput, "_vp", TimedVP())
+    monkeypatch.setattr(hinput, "move", move)
+    monkeypatch.setattr(hinput.time, "sleep", clock.sleep)
+    monkeypatch.setattr(hinput.time, "monotonic", clock.monotonic)
+    hinput.drag(x1, y1, x2, y2)
+    return events, clock
+
+
+def _between_press_and_release(events):
+    kinds = [kind for kind, _, _ in events]
+    return events[kinds.index("press") + 1 : kinds.index("release")]
+
+
+def test_drag_holds_after_the_press_and_before_the_release(monkeypatch):
+    # Firefox's HTML5 drag and drop needs time after the press to start its
+    # drag, and time after the last move for the drop target to accept it:
+    # Hyprland cancels a drop that no offer has accepted at the release
+    events, _ = _timed_drag(monkeypatch, 100, 100, 400, 100)
+    assert events[0] == ("move", 0.0, (100, 100))  # placed before the press
+    press = next(e for e in events if e[0] == "press")
+    release = next(e for e in events if e[0] == "release")
+    path = _between_press_and_release(events)
+    assert {kind for kind, _, _ in path} == {"move"}
+    assert path[0][1] - press[1] >= hinput.DRAG_HOLD_S - EPS
+    assert release[1] - path[-1][1] >= hinput.DRAG_HOLD_S - EPS
+    assert path[-1][2] == (400, 100)
+
+
+def test_drag_steps_are_spaced_and_last_at_least_200_ms(monkeypatch):
+    events, _ = _timed_drag(monkeypatch, 0, 0, 30, 0)  # short: the minimum step count
+    times = [t for _, t, _ in _between_press_and_release(events)]
+    assert len(times) == hinput.DRAG_MIN_STEPS
+    assert min(b - a for a, b in pairwise(times)) >= hinput.DRAG_STEP_S - EPS
+    assert times[-1] - times[0] >= 0.2 - EPS
+
+
+def test_a_slow_compositor_call_is_not_padded_with_a_step_wait(monkeypatch):
+    # every step is a compositor call: when the call alone outlasts the step
+    # interval the drag adds no wait on top, so a long drag stays short
+    events, _ = _timed_drag(monkeypatch, 0, 0, 30, 0, move_cost=0.03)
+    times = [t for _, t, _ in _between_press_and_release(events)]
+    assert max(b - a for a, b in pairwise(times)) == pytest.approx(0.03)
+
+
+def test_every_wait_inside_a_drag_sees_the_held_button(monkeypatch):
+    # the kill switch can land in the hold before the release too, and
+    # release_held only releases a button it can see
+    events, clock = _timed_drag(monkeypatch, 0, 0, 100, 0)
+    press = next(t for kind, t, _ in events if kind == "press")
+    release = next(t for kind, t, _ in events if kind == "release")
+    held = [button for t, button in clock.sleeps if press <= t < release]
+    assert len(held) >= hinput.DRAG_MIN_STEPS  # both holds and the step waits
+    assert set(held) == {"left"}
+    assert hinput._held_button is None
+
+
+@pytest.mark.parametrize(
+    "to,steps",
+    [
+        ((0, 0), 21),  # pressed and held in place still takes the minimum
+        ((30, 0), 21),  # short: 21 steps of under 10 px
+        ((300, 400), 50),  # 500 px: 10 px steps
+        ((3000, 0), 100),  # long: capped, so the steps grow instead of the time
+    ],
+)
+def test_drag_path(to, steps):
+    path = hinput.drag_path(0, 0, *to)
+    assert len(path) == steps
+    assert path[-1] == to  # exactly the target, not a float near it
+    points = [(0, 0), *path]
+    longest = max(math.dist(a, b) for a, b in pairwise(points))
+    allowed = max(hinput.DRAG_STEP_PX, math.dist((0, 0), to) / hinput.DRAG_MAX_STEPS)
+    assert longest <= allowed + EPS
+
+
+def test_a_failed_move_mid_drag_still_releases_the_button(monkeypatch):
+    from hypruse.wire import PRESSED, RELEASED
+
+    vp = FakeVP()
+    calls = []
+
+    def move(x, y):
+        calls.append((x, y))
+        if len(calls) == 5:  # the placement, then the fourth path step
+            raise hinput.hyprctl.HyprctlError("the compositor went away")
+
+    monkeypatch.setattr(hinput, "_vp", vp)
+    monkeypatch.setattr(hinput, "move", move)
+    monkeypatch.setattr(hinput.time, "sleep", lambda s: None)
+    with pytest.raises(hinput.hyprctl.HyprctlError, match="went away"):
+        hinput.drag(0, 0, 300, 0)
+    assert vp.events == [("left", PRESSED), ("left", RELEASED)]
+    assert hinput._held_button is None
+
+
+# A number of two or more digits is a keycode to Hyprland, and one from 272
+# up a mouse button: keyboard(keys="272") was a left click past every
+# pointer guard, so a caller's key is never a bare number
+@pytest.mark.parametrize("combo", ["38", "272", "ctrl+38", "00"])
+def test_parse_combo_refuses_a_number_of_more_than_one_digit(combo):
+    with pytest.raises(hinput.InputError, match="keycode"):
+        hinput.parse_combo(combo)
+
+
+@pytest.mark.parametrize("name", ["5", "F5", "3270_Duplicate", "U20AC"])
+def test_parse_combo_still_takes_a_digit_and_names_with_digits(name):
+    assert hinput.parse_combo(name) == ([], name)
+
+
+@pytest.mark.parametrize("combo,shown", [("ctl+hunter2", "'ctl'"), ("a+b", "at part 1")])
+def test_an_unknown_modifier_is_named_without_the_rest_of_the_combo(combo, shown):
+    # the key after it can be a typed character, and the journal keeps the error
+    with pytest.raises(hinput.InputError, match="unknown modifier") as err:
+        hinput.parse_combo(combo)
+    assert shown in str(err.value)
+    assert combo not in str(err.value) and "hunter2" not in str(err.value)
+    assert "'b'" not in str(err.value)
+
+
+def test_a_wtype_timeout_does_not_carry_the_command_line(monkeypatch):
+    # subprocess.TimeoutExpired's message is the whole argv, the key included,
+    # and the server writes an error's traceback to the client's log
+    def hang(argv, **kw):
+        raise hinput.subprocess.TimeoutExpired(cmd=argv, timeout=15)
+
+    monkeypatch.setattr(hinput.shutil, "which", lambda name: "/usr/bin/wtype")
+    monkeypatch.setattr(hinput.subprocess, "run", hang)
+    with pytest.raises(hinput.InputError) as err:
+        hinput._wtype(["-k", "h"])
+    assert str(err.value) == "wtype timed out after 15 s"
+    assert err.value.__cause__ is None and err.value.__suppress_context__

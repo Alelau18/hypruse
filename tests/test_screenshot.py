@@ -230,6 +230,18 @@ def test_hidpi_explicit_downscale(monkeypatch):
     assert (meta["image"], meta["scale"]) == ([1000, 600], 1.0)
 
 
+def test_an_explicit_scale_cannot_lift_an_inline_image_past_the_edge_cap(monkeypatch):
+    # the client would shrink a 2000 px image itself, under the coordinate
+    # metadata; a deliberate zoom-out below the cap is still honoured
+    calls = _hidpi_grim(monkeypatch, [WIDE_HIDDEN])
+    _, meta = screenshot.capture(window="0xh", scale=1.0, max_edge=1568)
+    assert calls[-1][calls[-1].index("-s") + 1] == "0.784"
+    assert meta["image"] == [1568, 941]
+    _, meta = screenshot.capture(window="0xh", scale=0.5, max_edge=1568)
+    assert calls[-1][calls[-1].index("-s") + 1] == "0.5"
+    assert meta["image"] == [1000, 600]
+
+
 def test_hidpi_full_resolution(monkeypatch):
     calls = _hidpi_grim(monkeypatch, [WIDE_HIDDEN])
     _, meta = screenshot.capture(window="0xh")
@@ -380,6 +392,15 @@ def test_read_only_hints_do_not_name_tools_that_are_not_there(monkeypatch):
     with pytest.raises(screenshot.ScreenshotError) as e:
         screenshot.zoom_region(100, 100, window="0xb")
     assert "hypr(" not in str(e.value) and "ask the human" in str(e.value)
+
+
+def test_a_floating_window_off_every_monitor_is_brought_back_with_center_window():
+    # it used to be told to tile the window, which also rearranges the
+    # windows it would tile among
+    reason = "it sits off every monitor, and focusing does not move it"
+    hint = screenshot._bring_forward({"address": "0xo"}, reason)
+    assert "hypr(action='center_window', target='0xo')" in hint
+    assert "toggle_floating" not in hint
 
 
 def test_a_missing_grim_is_reported_as_missing(monkeypatch):

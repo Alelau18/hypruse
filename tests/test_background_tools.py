@@ -10,7 +10,9 @@ from hypruse import server as srv
 REAL_UI_READ = srv._ui_read  # bound before the fixture stubs it
 REAL_PROVEN_FRAME = srv._proven_frame
 REAL_SEND_SHORTCUT = srv.hyprctl.send_shortcut
+REAL_SEND_SHORTCUTS = srv.hyprctl.send_shortcuts
 REAL_DISPATCH = srv.hyprctl.dispatch
+REAL_FOCUS_ON_ACTIVATE = srv._focus_on_activate
 
 CLIENT = {"address": "0xa", "class": "gedit", "title": "doc", "at": [100, 50],
           "size": [800, 600], "pid": 42, "workspace": {"id": 99}, "monitor": 0,
@@ -46,7 +48,7 @@ def wired_bg(monkeypatch):
         return dict(CLIENT, xwayland=s["xwayland"])
 
     monkeypatch.setattr(srv, "_resolve_window", resolve)
-    def ui_read(w="", name="", actionable=True, handles=False):
+    def ui_read(w="", name="", actionable=True, handles=False, offset=0):
         item = {"role": s["role"], "name": "Save" if s["role"] != "text" else "Name",
                 "x": 150, "y": 80, "clickable": True}
         if handles and s["frame_sure"]:  # like the real one: handles only when asked
@@ -76,11 +78,14 @@ def wired_bg(monkeypatch):
     monkeypatch.setattr(srv.hyprctl, "dispatch", dispatch)
     monkeypatch.setattr(srv.hyprctl, "send_shortcut",
                         lambda mods, key, addr: s["shortcuts"].append((mods, key, addr)))
+    monkeypatch.setattr(srv.hyprctl, "send_shortcuts",
+                        lambda chords, addr: s["shortcuts"].extend(
+                            (mods, key, addr) for mods, key in chords))
     monkeypatch.setattr(srv.hyprctl, "active_layout", lambda: ("us", "", ""))
     monkeypatch.setattr(srv.hyprctl, "layout_group", lambda: (0, 1))
     monkeypatch.setattr(
         srv.hinput, "click",
-        lambda x, y, button="left", double=False, hold_ms=0, precheck=None: (
+        lambda x, y, button="left", double=False, hold_ms=0, precheck=None, **_: (
             precheck and precheck(), s["clicks"].append((x, y))))
     monkeypatch.setattr(srv.hinput, "type_text", lambda t: s["typed"].append(t))
     # every service is the window's (pid 42) unless a test names one in pids
@@ -118,14 +123,20 @@ def wired_bg(monkeypatch):
         texts["field"] += text
         return True
 
-    s["fail_after"] = None
+    s["fail_after"], s["unsure"], s["shortcut_calls"] = None, 0, 0
 
-    def shortcut(mods, key, addr):
-        if s["fail_after"] is not None and len(s["shortcuts"]) >= s["fail_after"]:
-            raise srv.hyprctl.HyprctlError("window gone")
-        s["shortcuts"].append((mods, key, addr))
+    def one_key(mods, key, addr):
+        raise AssertionError("a key went out as a request of its own, not in a batch")
 
-    monkeypatch.setattr(srv.hyprctl, "send_shortcut", shortcut)
+    def shortcuts(chords, addr):
+        s["shortcut_calls"] += 1
+        for sent, (mods, key) in enumerate(chords):
+            if s["fail_after"] is not None and len(s["shortcuts"]) >= s["fail_after"]:
+                raise srv.hyprctl.KeysUnconfirmed(sent, s["unsure"])
+            s["shortcuts"].append((mods, key, addr))
+
+    monkeypatch.setattr(srv.hyprctl, "send_shortcut", one_key)
+    monkeypatch.setattr(srv.hyprctl, "send_shortcuts", shortcuts)
 
     monkeypatch.setattr(srv.a11y, "insert_text", insert)
     monkeypatch.setattr(srv.a11y, "text_of", lambda bus, svc, path: texts["field"])
@@ -191,6 +202,30 @@ def test_a_control_without_an_action_is_refused_in_the_background(wired_bg):
 def test_background_false_forces_the_old_path(wired_bg):
     srv.click_ui(name="Save", window="0xa", background=False)
     assert wired_bg["clicks"] and not wired_bg["actions"]
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize(("active", "background"), [("0xa", None), ("0xhuman", False)])
+def test_a_click_on_the_humans_screen_is_refused_while_a_down_holds_a_button(
+    wired_bg, monkeypatch, dry, active, background
+):
+    # the focus dispatch warps the cursor into the window, and a cursor that
+    # moves with the button held drags what it holds: the click used to be
+    # refused only after that, inside the input layer
+    monkeypatch.setattr(srv.hinput, "_down", "left")
+    if dry:
+        monkeypatch.setenv("HYPRUSE_DRYRUN", "1")
+    wired_bg["active"] = active
+    with pytest.raises(srv.hinput.InputError, match="held by pointer down"):
+        srv.click_ui(name="Save", window="0xa", background=background)
+    assert wired_bg["dispatch"] == [] and wired_bg["clicks"] == []
+
+
+def test_a_background_press_runs_while_a_down_holds_a_button(wired_bg, monkeypatch):
+    # the accessibility action moves no cursor, so the hold is not touched
+    monkeypatch.setattr(srv.hinput, "_down", "left")
+    srv.click_ui(name="Save", window="0xa")
+    assert wired_bg["actions"] == [("svc", "/save")] and wired_bg["dispatch"] == []
 
 
 def test_a_text_field_gets_the_apps_own_focus(wired_bg):
@@ -305,15 +340,37 @@ def test_typing_into_a_hidden_text_field_uses_accessibility_text(wired_bg):
     assert "accessibility interface" in out and "holds the typed text (5 characters)" in out
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_typing_without_a_text_field_sends_chords(wired_bg):
     srv.keyboard("type", text="A1", window="0xa")
     assert wired_bg["shortcuts"] == [("SHIFT", "a", "0xa"), ("", "1", "0xa")]  # us layout
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_typing_follows_the_layout(wired_bg, monkeypatch):
     monkeypatch.setattr(srv.hyprctl, "active_layout", lambda: ("fr", "", ""))
     srv.keyboard("type", text="1@", window="0xa")
     assert wired_bg["shortcuts"] == [("SHIFT", "ampersand", "0xa"), ("MOD5", "agrave", "0xa")]
+
+
+def test_a_key_whose_name_another_key_shares_goes_by_keycode(wired_bg, monkeypatch):
+    # on fr, Hyprland finds "parenleft" on the keypad's parenthesis key, not
+    # on the 5 key, so "5" and "]" sent by name would arrive as "(" and ")"
+    monkeypatch.setattr(srv.hyprctl, "active_layout", lambda: ("fr", "", ""))
+    srv.keyboard("type", text="5]", window="0xa")
+    assert wired_bg["shortcuts"] == [("SHIFT", "code:14", "0xa"), ("MOD5", "code:20", "0xa")]
+    srv.keyboard("key", keys="ctrl+5", window="0xa")
+    assert wired_bg["shortcuts"][-1] == ("CTRL SHIFT", "code:14", "0xa")
+
+
+def test_background_keys_on_a_hyprland_conf_go_by_keycode(wired_bg, monkeypatch):
+    # Hyprland 0.56 looks a key name up with the keyboard's locks on, so
+    # with Caps Lock on no key is "a" and every letter is "key not found"
+    monkeypatch.setattr(srv.hyprctl, "_provider", srv.hyprctl.HYPRLANG)
+    srv.keyboard("type", text="A1", window="0xa")
+    srv.keyboard("key", keys="ctrl+s", window="0xa")
+    assert wired_bg["shortcuts"] == [  # us layout
+        ("SHIFT", "code:38", "0xa"), ("", "code:10", "0xa"), ("CTRL", "code:39", "0xa")]
 
 
 def test_a_character_the_layout_lacks_is_refused_before_any_key(wired_bg):
@@ -322,6 +379,7 @@ def test_a_character_the_layout_lacks_is_refused_before_any_key(wired_bg):
     assert wired_bg["shortcuts"] == []  # nothing half-typed
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_a_key_combo_goes_through_sendshortcut(wired_bg):
     out = str(srv.keyboard("key", keys="ctrl+s", window="0xa"))
     assert wired_bg["shortcuts"] == [("CTRL", "s", "0xa")]
@@ -351,25 +409,28 @@ def test_the_key_goes_to_the_window_the_guards_checked(wired_bg, monkeypatch, pr
     # hyprctl, so that field, and only it, must name the guarded window
     sent = []
     monkeypatch.setattr(srv.hyprctl, "send_shortcut", REAL_SEND_SHORTCUT)
+    monkeypatch.setattr(srv.hyprctl, "send_shortcuts", REAL_SEND_SHORTCUTS)
     monkeypatch.setattr(srv.hyprctl, "dispatch", REAL_DISPATCH)
     monkeypatch.setattr(srv.hyprctl, "_provider", prov)
     monkeypatch.setattr(srv.hyprctl, "_run", lambda *a: sent.append(a) or "ok")
     srv.keyboard("key", keys=keys, window="0xa")
-    ((verb, *request),) = sent
-    assert verb == "dispatch"
+    # background keys go as one batch of dispatches, here of one
+    ((verb, spec),) = sent
+    assert verb == "--batch" and " ; " not in spec
+    request = spec.removeprefix("dispatch ")
     if prov == srv.hyprctl.HYPRLANG:
-        name, arg = request
+        name, arg = request.split(" ", 1)
         assert name == "sendshortcut"
         fields = [f.strip() for f in arg.split(",")]
         assert len(fields) == 3 and fields[2] == "address:0xa"
     else:
-        (expr,) = request
-        assert expr.count("window =") == 1 and expr.endswith('window = "address:0xa" })')
+        assert request.count("window =") == 1 and request.endswith('window = "address:0xa" })')
 
 
 def test_a_selector_in_the_keys_never_reaches_hyprland_from_a_sequence(wired_bg, monkeypatch):
     sent = []
     monkeypatch.setattr(srv.hyprctl, "send_shortcut", REAL_SEND_SHORTCUT)
+    monkeypatch.setattr(srv.hyprctl, "send_shortcuts", REAL_SEND_SHORTCUTS)
     monkeypatch.setattr(srv.hyprctl, "dispatch", REAL_DISPATCH)
     monkeypatch.setattr(srv.hyprctl, "_provider", srv.hyprctl.LUA)
     monkeypatch.setattr(srv.hyprctl, "_run", lambda *a: sent.append(a) or "ok")
@@ -379,10 +440,73 @@ def test_a_selector_in_the_keys_never_reaches_hyprland_from_a_sequence(wired_bg,
     assert sent == []
 
 
+def test_a_key_name_cannot_carry_a_second_hyprctl_command(wired_bg):
+    # hyprctl up to 0.57.2 turns "/--batch" anywhere in the request into a
+    # batch of ';'-separated commands, so the key name is the way in
+    with pytest.raises(srv.hinput.InputError, match="is not a key name"):
+        srv.keyboard("key", keys="ctrl+x/--batch;dispatch exec true", window="0xa")
+    assert wired_bg["shortcuts"] == []
+    assert wired_bg["dispatch"] == []
+
+
+@pytest.mark.parametrize("keys", ["38", "272"])
+def test_a_key_by_number_is_refused_before_anything_is_sent(wired_bg, keys):
+    # Hyprland reads two or more digits as a keycode, 272 up as a mouse button
+    with pytest.raises(srv.hinput.InputError, match="keycode"):
+        srv.keyboard("key", keys=keys, window="0xa")
+    assert wired_bg["shortcuts"] == []
+    assert wired_bg["dispatch"] == []
+
+
 def test_keys_to_an_xwayland_window_are_refused(wired_bg):
     wired_bg["xwayland"] = True
     with pytest.raises(srv.trust.TrustError, match="XWayland"):
         srv.keyboard("key", keys="ctrl+s", window="0xa")
+
+
+def test_an_xwayland_window_that_can_take_the_keys_on_the_humans_screen_is_sent_there(
+    wired_bg,
+):
+    # on the human's screen a focused XWayland window gets keys mapped on
+    # the layout, so background=false is a way to type this text
+    wired_bg["xwayland"] = True
+    with pytest.raises(srv.trust.TrustError, match="XWayland") as err:
+        srv.keyboard("type", text="ok", window="0xa")
+    assert "background=false" in str(err.value)
+
+
+@pytest.mark.parametrize("kind", ["no key", "second layout"])
+def test_an_xwayland_window_is_not_sent_to_the_humans_screen_for_keys_refused_there(
+    wired_bg, monkeypatch, kind
+):
+    # the human's screen maps an XWayland window's keys the same way, so
+    # background=false would only refuse the same keys again
+    wired_bg["xwayland"] = True
+    text = "ok \u4e0a"
+    if kind == "second layout":
+        monkeypatch.setattr(srv.hyprctl, "layout_group", lambda: (1, 2))
+        text = "ok"
+    with pytest.raises(srv.trust.TrustError) as err:
+        srv.keyboard("type", text=text, window="0xa")
+    assert ("character 4" if kind == "no key" else "layout 2 of 2") in str(err.value)
+    assert "background=false" not in str(err.value)
+    assert "ask the human" in str(err.value)
+    assert wired_bg["shortcuts"] == [] and wired_bg["typed"] == []
+
+
+def test_a_wayland_window_still_offers_the_humans_screen_for_a_character_wtype_types(wired_bg):
+    # wtype types any character on the human's screen, so the hint stands
+    with pytest.raises(srv.trust.TrustError, match="character 4") as err:
+        srv.keyboard("type", text="ok \u4e0a", window="0xa")
+    assert "background=false" in str(err.value)
+
+
+def test_a_bare_modifier_for_an_xwayland_window_still_offers_the_humans_screen(wired_bg):
+    # a bare modifier tap goes through wtype on the human's screen
+    wired_bg["xwayland"] = True
+    with pytest.raises(srv.trust.TrustError, match="bare modifier") as err:
+        srv.keyboard("key", keys="shift", window="0xa")
+    assert "background=false" in str(err.value)
 
 
 def test_a_password_field_needs_allow_auth(wired_bg):
@@ -392,15 +516,42 @@ def test_a_password_field_needs_allow_auth(wired_bg):
     assert wired_bg["inserted"] == []
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_keyboard_without_a_window_types_into_the_humans_window_in_automatic_mode(wired_bg):
+    wired_bg["active"] = "0xa"  # the window the guards resolve as the focused one
     srv.keyboard("type", text="x")
-    assert wired_bg["typed"] == ["x"] and wired_bg["shortcuts"] == []
+    # on the human's screen: to the keyboard focus, no window named
+    assert wired_bg["typed"] == [] and wired_bg["shortcuts"] == [("", "x", "")]
 
 
 def test_the_guarantee_requires_a_window(wired_bg, monkeypatch):
     monkeypatch.setenv("HYPRUSE_BACKGROUND", "1")
     with pytest.raises(srv.trust.TrustError, match="window="):
         srv.keyboard("type", text="x")
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_keys_that_focus_a_window_are_refused_while_a_down_holds_a_button(
+    wired_bg, monkeypatch, dry
+):
+    # keyboard(window=) on the human's screen focuses the window first, and
+    # Hyprland warps the cursor into a window it focuses
+    monkeypatch.setattr(srv.hinput, "_down", "left")
+    if dry:
+        monkeypatch.setenv("HYPRUSE_DRYRUN", "1")
+    wired_bg["active"] = "0xa"
+    with pytest.raises(srv.hinput.InputError, match="held by pointer down"):
+        srv.keyboard("type", text="hi", window="0xa")
+    assert wired_bg["dispatch"] == [] and wired_bg["typed"] == []
+
+
+@pytest.mark.usefixtures("lua_session")
+def test_keys_with_no_window_still_go_while_a_down_holds_a_button(wired_bg, monkeypatch):
+    # nothing is focused first, so the cursor stays where the hold put it
+    monkeypatch.setattr(srv.hinput, "_down", "left")
+    wired_bg["active"] = "0xa"  # the window the guards resolve as the focused one
+    srv.keyboard("type", text="x")
+    assert wired_bg["shortcuts"] == [("", "x", "")] and wired_bg["dispatch"] == []
 
 
 
@@ -554,6 +705,11 @@ def launch_fake(monkeypatch):
     monkeypatch.setattr(srv.hyprctl, "query",
                         lambda what: s["monitors"] if what == "monitors" else s["clients"])
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: s["dispatch"].append(a))
+    # background.calm has tests of its own (test_agent_windows.py); here it
+    # is recorded apart, so `dispatch` still holds only what launch moved
+    s["calmed"], s["calm_note"] = [], ""
+    monkeypatch.setattr(srv.bg, "calm",
+                        lambda address: s["calmed"].append(address) or s["calm_note"])
     monkeypatch.setattr(srv, "_active_address",
                         lambda: s["active"].pop(0) if len(s["active"]) > 1 else s["active"][0])
     monkeypatch.setattr(srv.trust, "note_launched", lambda *a: None)
@@ -727,10 +883,11 @@ def test_a_press_in_a_window_its_tree_cannot_tell_apart_is_refused(wired_bg):
 
 
 def test_ui_read_hands_out_controls_only_from_a_proven_frame(wired_bg, monkeypatch):
-    monkeypatch.setattr(srv.a11y, "find_elements",
-                        lambda bus, s_, p, name="", actionable=True, owner=None: (
-        [{"role": "push button", "name": "Save", "extent": (10, 10, 20, 20),
-          "clickable": True, "svc": s_, "path": p + "/save"}], False))
+    def find(bus, s_, p, name="", actionable=True, owner=None, max_results=60):
+        return ([{"role": "push button", "name": "Save", "extent": (10, 10, 20, 20),
+                  "clickable": True, "svc": s_, "path": p + "/save"}], False)
+
+    monkeypatch.setattr(srv.a11y, "find_elements", find)
     sure = REAL_UI_READ("0xa", handles=True)
     assert sure[0]["_svc"] == "app" and "_unsure" not in sure[0]
     wired_bg["frame_sure"] = False
@@ -771,6 +928,7 @@ def test_typing_without_an_accessibility_bus_falls_back_to_keys(wired_bg, monkey
     assert len(wired_bg["shortcuts"]) == 2
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_newlines_and_tabs_are_keys_even_with_a_text_field(wired_bg):
     # wtype and sendshortcut press Return for a newline; inserting a raw
     # newline into an entry would submit nothing
@@ -786,6 +944,19 @@ def test_a_key_that_fails_partway_says_how_many_landed(wired_bg):
         srv.keyboard("type", text="abcd", window="0xa")
     # Hyprland's own error names the key, a character of the typed text
     assert "window gone" not in str(err.value)
+
+
+def test_typed_keys_go_out_in_one_call(wired_bg):
+    srv.keyboard("type", text="hello", window="0xa")
+    assert wired_bg["shortcut_calls"] == 1 and len(wired_bg["shortcuts"]) == 5
+
+
+def test_keys_hyprland_did_not_confirm_are_reported_as_maybe_sent(wired_bg):
+    wired_bg["fail_after"], wired_bg["unsure"] = 2, 2
+    with pytest.raises(srv.hyprctl.HyprctlError, match="sent 2 of 4 keys") as err:
+        srv.keyboard("type", text="abcd", window="0xa")
+    msg = str(err.value)
+    assert "may have arrived" in msg and "with ui" in msg and "refused" not in msg
 
 
 def test_launch_never_opens_on_an_agent_workspace_the_human_is_viewing(launch_fake):
@@ -889,6 +1060,29 @@ def test_a_single_instance_app_is_recognised_by_its_class(monkeypatch):
         {"workspace": "1", "class": "foot"})
 
 
+@pytest.mark.parametrize(("workspace", "event_ws", "record"), [
+    # the unnamed scratchpad: launch takes `special`, Hyprland names it special:special
+    ("special", "special:special", {"id": -98, "name": "special:special"}),
+    ("special", "special:special", {"name": "special:special"}),  # 0.57: no id
+    ("special:term", "special:term", {"name": "special:term"}),
+    ("name:notes", "notes", {"name": "notes"}),
+    ("7", "7", {"id": 7, "name": "7"}),
+])
+def test_a_placed_launch_knows_its_window_by_every_spelling_of_the_workspace(
+    monkeypatch, workspace, event_ws, record
+):
+    # the event names the workspace, the client record carries it; either
+    # must match the selector the launch was given, or a window that opened
+    # just where it was asked is reported as no window at all
+    monkeypatch.setattr(srv, "_client_by_address", lambda a: {
+        "address": a, "workspace": {"id": 1, "name": "1"}})  # the event alone must match
+    accept = srv._launched_window(workspace, "yad")
+    assert accept({"address": "0xy", "workspace": event_ws, "class": "kitty"})
+    assert accept({"address": "0xy", "workspace": record, "class": "kitty"})
+    assert not srv._launched_window(workspace, "")({"address": "0xy", "workspace": {
+        "id": 1, "name": "1"}, "class": "kitty"})
+
+
 # --- review fixes: the seat, focus, dry runs, sequence --------------------------
 
 
@@ -957,10 +1151,12 @@ def test_then_ui_after_a_background_press_that_closed_its_window_shows_no_other(
     assert "0xa" in out[-1].text and "Save" not in out[-1].text
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_the_keyboard_on_the_humans_own_window_stays_in_the_foreground(wired_bg):
     wired_bg["active"] = "0xa"
     srv.keyboard("type", text="x", window="0xa")
-    assert wired_bg["typed"] == ["x"] and wired_bg["shortcuts"] == []
+    # focused, then the keys to the keyboard focus, no window named
+    assert wired_bg["typed"] == [] and wired_bg["shortcuts"] == [("", "x", "")]
     assert ("focuswindow", "address:0xa") in wired_bg["dispatch"]
 
 
@@ -998,6 +1194,7 @@ def test_an_auth_dialog_and_a_locked_session_refuse_background_input(wired_bg, m
         srv.keyboard("key", keys="ctrl+s", window="0xa")
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_a_shifted_keysym_name_goes_through_the_layout(wired_bg):
     srv.keyboard("key", keys="ctrl+plus", window="0xa")
     assert wired_bg["shortcuts"] == [("CTRL SHIFT", "equal", "0xa")]  # us layout
@@ -1025,10 +1222,11 @@ def test_an_unproven_window_with_a_password_field_anywhere_refuses_typing(wired_
 
 
 def test_ui_of_an_unproven_window_says_its_controls_may_be_anothers(wired_bg, monkeypatch):
-    monkeypatch.setattr(srv.a11y, "find_elements",
-                        lambda bus, s_, p, name="", actionable=True, owner=None: (
-        [{"role": "push button", "name": "Save", "extent": (10, 10, 20, 20),
-          "clickable": True, "svc": s_, "path": p + "/save"}], False))
+    def find(bus, s_, p, name="", actionable=True, owner=None, max_results=60):
+        return ([{"role": "push button", "name": "Save", "extent": (10, 10, 20, 20),
+                  "clickable": True, "svc": s_, "path": p + "/save"}], False)
+
+    monkeypatch.setattr(srv.a11y, "find_elements", find)
     wired_bg["frame_sure"] = False
     assert "another window" in REAL_UI_READ("0xa")[-1]["note"]
     wired_bg["frame_sure"] = True
@@ -1107,6 +1305,7 @@ def test_a_rehearsed_press_reads_plainly(wired_bg, monkeypatch):
     assert "would press push button 'Save' in gedit through its accessibility action" in out
 
 
+@pytest.mark.usefixtures("lua_session")
 def test_escape_and_delete_are_keys_too(wired_bg):
     wired_bg["focused_text"] = ("svc", "/name", 79)
     srv.keyboard("type", text="a\x1b", window="0xa")
@@ -1394,7 +1593,15 @@ def strict_fg(wired_bg, monkeypatch):
     monkeypatch.setenv("HYPRUSE_AUTH_GUARD", "strict")
     wired_bg["keys"] = []
     monkeypatch.setattr(srv.hinput, "key_combo", lambda k: wired_bg["keys"].append(k))
+    _through_wtype(monkeypatch)
     return wired_bg
+
+
+def _through_wtype(monkeypatch):
+    """Keys on the human's screen go through wtype, as for a key the layout
+    lacks, so a test can read them where wtype would type them."""
+    monkeypatch.setattr(srv, "_wayland_chords", lambda *a: None)
+    monkeypatch.setattr(srv.hinput, "check_wtype_binds", lambda *a, **k: None)
 
 
 def test_strict_refuses_a_key_into_a_password_field_in_the_foreground(strict_fg):
@@ -1434,6 +1641,7 @@ def test_strict_checks_every_field_of_a_frame_it_cannot_prove(strict_fg):
 def test_strict_is_opt_in_in_the_foreground(wired_bg, monkeypatch):
     # V64: the default is the class check only; the docstring says so now
     walked = []
+    _through_wtype(monkeypatch)
     monkeypatch.setattr(srv, "_census", lambda *a, **k: walked.append(1))
     srv.keyboard("type", text="hunter2", window="0xa", background=False)
     assert walked == [] and wired_bg["typed"] == ["hunter2"]
@@ -1565,11 +1773,14 @@ def test_a_guard_checks_the_pixel_the_click_goes_to(wired_bg, monkeypatch):
 
 def test_typing_stops_when_the_layout_switches_partway(wired_bg, monkeypatch):
     # V58: the group was checked once, then N keys were sent through it
-    groups = iter([(0, 2), (0, 2), (1, 2)])
+    # the keys go a batch at a time, and the layout is read again between two
+    groups = iter([(0, 2), (1, 2)])
     monkeypatch.setattr(srv.hyprctl, "layout_group", lambda: next(groups, (1, 2)))
-    with pytest.raises(srv.hyprctl.HyprctlError, match="sent 2 of 3 keys"):
-        srv.keyboard("type", text="abc", window="0xa")
-    assert len(wired_bg["shortcuts"]) == 2
+    text = "a" * (srv.hyprctl.KEYS_PER_BATCH + 6)
+    with pytest.raises(srv.hyprctl.HyprctlError,
+                       match=f"sent {srv.hyprctl.KEYS_PER_BATCH} of {len(text)} keys"):
+        srv.keyboard("type", text=text, window="0xa")
+    assert len(wired_bg["shortcuts"]) == srv.hyprctl.KEYS_PER_BATCH
 
 
 def test_a_line_break_into_a_large_window_with_no_password_field_known_goes(wired_bg):
@@ -1583,8 +1794,10 @@ def test_a_line_break_into_a_large_window_with_no_password_field_known_goes(wire
         srv.keyboard("type", text="one\ttwo", window="0xa")  # a Tab still moves the focus
 
 
-def test_a_keysyms_other_name_goes_as_the_key_the_layout_has(wired_bg):
-    # review of c2ba565: Page_Up (the pgup alias) is xkb's Prior
+def test_a_keysyms_other_name_goes_as_the_key_the_layout_has(wired_bg, monkeypatch):
+    # review of c2ba565: Page_Up (the pgup alias) is xkb's Prior. On a Lua
+    # session a key goes by its name (hyprland.conf sends it by keycode)
+    monkeypatch.setattr(srv.hyprctl, "_provider", srv.hyprctl.LUA)
     srv.keyboard("key", keys="pgup", window="0xa")
     srv.keyboard("key", keys="ISO_Left_Tab", window="0xa")
     assert wired_bg["shortcuts"] == [("", "Prior", "0xa"), ("SHIFT", "Tab", "0xa")]
@@ -1618,7 +1831,7 @@ def test_a_foreground_click_ui_checks_the_point_again_at_the_press(wired_bg, mon
 def real_ui(wired_bg, monkeypatch):
     monkeypatch.setattr(srv, "_ui_read", REAL_UI_READ)
     monkeypatch.setattr(srv.a11y, "find_elements",
-                        lambda bus, s_, p, name="", actionable=True, owner=None: (
+                        lambda bus, s_, p, name="", actionable=True, owner=None, **_: (
                             [{"role": "push button", "name": "Save", "extent": (10, 10, 20, 20),
                               "clickable": True, "svc": s_, "path": p + "/save"}], False))
     wired_bg["frame_sure"] = False
@@ -1739,3 +1952,78 @@ def test_under_the_guarantee_the_agents_own_running_app_is_still_moved(launch_fa
     out = srv.launch("foot")
     assert ("movetoworkspacesilent", "99,address:0xnew") in launch_fake["dispatch"]
     assert "counts it as the agent's" in out["note"] and "refuses input" not in out["note"]
+
+
+# --- agent-window hygiene -------------------------------------------------------
+
+
+def test_a_window_launched_onto_an_agent_workspace_is_calmed(launch_fake):
+    out = srv.launch("foot")
+    assert launch_fake["calmed"] == ["0xnew"]
+    assert "did not take" not in out["note"]
+
+
+def test_a_window_moved_onto_an_agent_workspace_is_calmed_too(launch_fake):
+    launch_fake["lands"] = "1"  # a single-instance app opened on the human's workspace
+    srv.launch("foot")
+    assert ("movetoworkspacesilent", "99,address:0xnew") in launch_fake["dispatch"]
+    assert launch_fake["calmed"] == ["0xnew"]
+
+
+@pytest.mark.parametrize("kwargs", [{"background": False}, {"workspace": "3"}])
+def test_a_window_launched_for_the_human_is_left_alone(launch_fake, kwargs):
+    srv.launch("foot", **kwargs)
+    assert launch_fake["calmed"] == []
+
+
+def test_with_background_off_a_launch_is_left_alone(launch_fake, monkeypatch):
+    monkeypatch.setenv("HYPRUSE_BACKGROUND", "0")
+    srv.launch("foot", workspace="98")
+    assert launch_fake["calmed"] == []
+
+
+def test_what_hyprland_did_not_take_reaches_the_launch_result(launch_fake):
+    launch_fake["calm_note"] = "Hyprland did not take focus_on_activate for this window"
+    out = srv.launch("foot")
+    assert out["note"].endswith("; Hyprland did not take focus_on_activate for this window")
+
+
+def test_a_dry_run_launch_calms_nothing(launch_fake, monkeypatch):
+    monkeypatch.setattr(srv.journal, "dry_run", lambda: True)
+    srv.launch("foot")
+    assert launch_fake["calmed"] == []
+
+
+def _focus_on_activate_desktop(monkeypatch, tags):
+    # Omarchy turns misc:focus_on_activate on; getprop answers false for a
+    # window whether or not anything set it
+    client = dict(CLIENT, tags=tags)
+
+    def query(what):
+        if what == "clients":
+            return [client]
+        if what == "getprop address:0xa focus_on_activate":
+            return {"focus_on_activate": False}
+        if what == "getoption misc:focus_on_activate":
+            return {"option": "misc:focus_on_activate", "int": 1}
+        return {}
+
+    monkeypatch.setattr(srv, "_focus_on_activate", REAL_FOCUS_ON_ACTIVATE)
+    monkeypatch.setattr(srv.hyprctl, "query", query)
+
+
+def test_a_gtk3_field_in_a_window_hypruse_calmed_takes_focus(wired_bg, monkeypatch):
+    wired_bg["role"] = "text"
+    _focus_on_activate_desktop(monkeypatch, ["hypruse-agent"])
+    srv.click_ui(name="Name", window="0xa")
+    assert wired_bg["grabbed"] == [("svc", "/name")]
+
+
+def test_a_gtk3_field_in_a_window_nothing_set_is_refused_under_the_option(wired_bg, monkeypatch):
+    # before this fix the false from getprop read as "off" and the field
+    # was focused, which switched the human to the window
+    wired_bg["role"] = "text"
+    _focus_on_activate_desktop(monkeypatch, [])
+    with pytest.raises(srv.trust.TrustError, match="focus_on_activate"):
+        srv.click_ui(name="Name", window="0xa")
+    assert wired_bg["grabbed"] == []

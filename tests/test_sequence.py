@@ -2,6 +2,7 @@
 effort) when the desktop changes structurally between steps."""
 
 import json
+from typing import get_args
 
 import pytest
 
@@ -404,6 +405,8 @@ def test_final_drain_reports_last_step_change(wired, monkeypatch):
 
 
 def test_stops_on_step_error(wired, monkeypatch):
+    # a step that passes the up-front check and then fails while running
+    # still stops the run, and the steps after it do not run
     _stream(monkeypatch, [])
     steps = [{"op": "pointer", "action": "move", "x": 1, "y": 1},
              {"op": "keyboard", "action": "key", "keys": "boom"},
@@ -428,7 +431,7 @@ def test_stop_on_change_false_skips_stream(wired, monkeypatch):
     srv.sequence(
         [
             {"op": "pointer", "action": "move", "x": 1, "y": 1},
-            {"op": "hypr", "action": "workspace"},
+            {"op": "hypr", "action": "workspace", "workspace": "2"},
         ],
         stop_on_change=False,
         then="none",
@@ -472,13 +475,15 @@ def test_wait_for_timeout_clamped_to_budget(monkeypatch):
     assert stream.wait_calls[0][1] == pytest.approx(5.0)
 
 
-def test_real_dispatch_wiring(monkeypatch):
+def test_real_dispatch_wiring(monkeypatch, lua_session):
     # exercises the REAL _dispatch_step -> real pointer/keyboard, only the
     # input/IPC backends mocked (closes the over-mocked-tests gap)
-    calls = {"moved": [], "typed": [], "dispatch": []}
+    calls = {"moved": [], "typed": [], "dispatch": [], "keys": []}
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
     monkeypatch.setattr(srv.hinput, "move", lambda x, y: calls["moved"].append((x, y)))
     monkeypatch.setattr(srv.hinput, "type_text", lambda t: calls["typed"].append(t))
+    monkeypatch.setattr(srv.hyprctl, "send_shortcuts", lambda chords, addr: calls[
+        "keys"].extend((mods, key, addr) for mods, key in chords))
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: calls["dispatch"].append(a))
     monkeypatch.setattr(srv.hyprctl, "cursor_pos", lambda: (3, 4))
     _client = {"address": "0xabc", "class": "kitty", "pid": 1, "title": "t",
@@ -495,7 +500,8 @@ def test_real_dispatch_wiring(monkeypatch):
     ]
     out = srv.sequence(steps, then="none")
     assert calls["moved"] == [(1, 2)]
-    assert calls["typed"] == ["hi"]
+    # a Wayland window on the human's screen: its keys go to the keyboard focus
+    assert calls["keys"] == [("", "h", ""), ("", "i", "")] and calls["typed"] == []
     assert ("focuswindow", "address:0xabc") in calls["dispatch"]  # window= focused first
     assert "all 2/2" in _head(out)
 
@@ -668,3 +674,142 @@ def test_a_noctalia_panel_opening_mid_sequence_stops_it(wired, monkeypatch):
     out = srv.sequence(steps, then="none")
     assert [s["op"] for s in wired] == ["pointer"]
     assert "openlayer" in _head(out) and "stopped after 1/2" in _head(out)
+
+
+# --- every step is checked before step 0 runs -------------------------------
+
+
+@pytest.fixture
+def never_started(monkeypatch):
+    """Opening the event stream is the run's first act: fail if it happens."""
+
+    def started():
+        raise AssertionError("the sequence started before every step was checked")
+
+    monkeypatch.setattr(srv.events, "EventStream", started)
+
+
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        ({"op": "teleport"},
+         "unknown step op 'teleport': pointer|keyboard|hypr|wait_for|click_ui"),
+        ({"op": "pointer", "action": "clik", "x": 1, "y": 1},
+         "unknown action 'clik' for a pointer step: move|click|drag|scroll"),
+        ({"op": "keyboard", "action": "tpye", "text": "hi"},
+         "unknown action 'tpye' for a keyboard step: type|key"),
+        ({"op": "hypr", "action": "workspce", "workspace": "2"},
+         "unknown action 'workspce' for a hypr step: workspace|focus_window"),
+        ({"op": "wait_for", "event": "window_opened"},
+         "unknown event 'window_opened' for a wait_for step: window_open|window_close"),
+        ({"op": "keyboard", "keys": "enter"}, "a keyboard step needs action: type|key"),
+        ({"op": "wait_for", "match": "kitty"}, "a wait_for step needs event: window_open"),
+    ],
+    ids=["op", "pointer", "keyboard", "hypr", "wait_for", "no-action", "no-event"],
+)
+def test_a_bad_later_step_is_refused_before_step_zero(wired, never_started, bad, reason):
+    steps = [{"op": "pointer", "action": "click", "x": 1, "y": 2}, bad]
+    with pytest.raises(ValueError) as exc:
+        srv.sequence(steps, then="none")
+    assert wired == []  # step 0, a valid click, never ran
+    msg = str(exc.value)
+    assert msg.startswith("step 1: ") and reason in msg
+    assert msg.endswith("; nothing was done")
+
+
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        ({"op": "hypr", "action": "place_window", "target": "0xabc"}, "place_window needs x and y"),
+        ({"op": "hypr", "action": "resize_window", "target": "0xabc", "width": 5},
+         "resize_window needs width and height"),
+        ({"op": "hypr", "action": "center_window", "target": "0xabc", "x": 5},
+         "center_window takes no x"),
+        ({"op": "hypr", "action": "workspace"}, "workspace action needs `workspace`"),
+        ({"op": "hypr", "action": "move_window", "target": "0xabc", "workspace": " "},
+         "move_window needs `workspace`"),
+    ],
+    ids=["place", "resize", "center", "workspace", "move"],
+)
+def test_a_hypr_steps_argument_errors_are_refused_before_step_zero(wired, never_started, bad,
+                                                                  reason):
+    # found only at its turn, the click before it had been delivered
+    steps = [{"op": "pointer", "action": "click", "x": 800, "y": 60}, bad]
+    with pytest.raises(ValueError) as exc:
+        srv.sequence(steps, then="none")
+    assert wired == []
+    assert str(exc.value) == f"step 1: {reason}; nothing was done"
+
+
+@pytest.mark.parametrize("match", ["x", "Hyprland"])
+def test_a_match_on_a_config_reload_wait_is_refused_before_step_zero(wired, never_started,
+                                                                    match):
+    # the wait itself refuses it (_wait_names), but only when its turn came,
+    # after the click before it had run
+    steps = [{"op": "pointer", "action": "click", "x": 1, "y": 2},
+             {"op": "wait_for", "event": "config_reload", "match": match}]
+    with pytest.raises(ValueError) as exc:
+        srv.sequence(steps, then="none")
+    assert wired == []
+    msg = str(exc.value)
+    assert msg.startswith("step 1: config_reload carries no fields to match")
+    assert msg.endswith("; nothing was done")
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ({"op": "hypr", "action": "toggle_special", "workspace": " term ", "target": "0xabc"},
+     "toggle_special takes no target: it shows or hides the scratchpad named by "
+     "workspace='term'"),
+    ({"op": "hypr", "action": "workspace", "workspace": "3", "target": "0xabc"},
+     "workspace takes no target: it switches to workspace='3'"),
+], ids=["toggle_special", "workspace"])
+def test_a_target_on_a_hypr_step_that_takes_none_is_refused_before_step_zero(
+        wired, never_started, bad, reason):
+    # hypr refuses it whatever the desktop looks like, but only when its turn
+    # came, after the click before it had run
+    steps = [{"op": "pointer", "action": "click", "x": 1, "y": 2}, bad]
+    with pytest.raises(ValueError) as exc:
+        srv.sequence(steps, then="none")
+    assert wired == []
+    msg = str(exc.value)
+    assert msg.startswith(f"step 1: {reason}")
+    assert msg.endswith("; nothing was done")
+
+
+def test_a_hypr_step_that_takes_no_target_passes_the_check_without_one():
+    srv._check_steps([{"op": "hypr", "action": "toggle_special", "workspace": "term"},
+                      {"op": "hypr", "action": "workspace", "workspace": "3", "target": ""}])
+
+
+def test_a_config_reload_wait_without_a_match_still_passes_the_check():
+    srv._check_steps([{"op": "wait_for", "event": "config_reload"},
+                      {"op": "wait_for", "event": "config_reload", "match": ""}])
+
+
+# what each hypr action needs before it can pass at all (the check refuses it without)
+_HYPR_NEEDS = {"workspace": {"workspace": "2"}, "move_window": {"workspace": "2"},
+               "place_window": {"x": 1, "y": 2}, "resize_window": {"width": 3, "height": 4}}
+
+_ACCEPTED = (
+    [{"op": "pointer", "action": a} for a in get_args(srv.PointerAction)]
+    + [{"op": "keyboard", "action": a} for a in get_args(srv.KeyboardAction)]
+    + [{"op": "hypr", "action": a, **_HYPR_NEEDS.get(a, {})} for a in get_args(srv.HyprAction)]
+    + [{"op": "wait_for", "event": e} for e in get_args(srv.WaitEvent)]
+    + [{"op": "click_ui", "name": "Save"}]
+)
+
+
+@pytest.mark.parametrize(
+    "step", _ACCEPTED,
+    ids=[f"{s['op']}-{s.get('action') or s.get('event') or 'name'}" for s in _ACCEPTED],
+)
+def test_every_value_the_tools_accept_passes_the_check(step):
+    srv._check_steps([step])  # raises nothing
+
+
+def test_a_steps_own_then_is_still_not_checked(wired, monkeypatch):
+    # _dispatch_step drops a step's `then`, so refusing one would break calls that work
+    _stream(monkeypatch, [])
+    steps = [{"op": "keyboard", "action": "key", "keys": "esc", "then": "Desktop"}]
+    out = srv.sequence(steps, then="none")
+    assert [s["op"] for s in wired] == ["keyboard"] and "all 1/1" in _head(out)

@@ -160,11 +160,13 @@ would land on a window other than yours is refused.
 
 ## What does not work, and why
 
-- `set_value`: hypruse has no verb that sets a value. Click the field by
-  element and type, click a check box, or click a dropdown and then its
-  option.
+- `set_value`: not mapped yet, although hypruse's `click_ui` can now set
+  a slider, spin button or text field (`--value`, `--text`). Until it is,
+  click the field by element and type, click a check box, or click a
+  dropdown and then its option.
 - Modifier keys held during a click, drag or scroll, and triple clicks:
-  hypruse's pointer has neither.
+  hypruse's pointer has both since 0.16.0 (`--mods`, `--triple`), but this
+  provider does not pass them on yet and answers `unsupported_action`.
 - Right, middle and double clicks by element in the background: an
   accessibility action is the control's primary action, a plain left
   click. They work in the foreground.

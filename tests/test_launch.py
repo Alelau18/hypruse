@@ -130,6 +130,19 @@ def test_launch_event_timeout_message(monkeypatch, no_sleep):
     assert isinstance(out, str) and "no new window" in out
 
 
+def test_a_launch_with_no_window_does_not_claim_the_command_ran(monkeypatch, no_sleep):
+    # Hyprland answers ok to exec whatever the shell does next, so a command
+    # the shell could not run (exit 127, not found) read as "launched, but ..."
+    from hypruse import verbs
+
+    fake = FakeHyprctl([[EXISTING]])
+    _patch(monkeypatch, fake, stream=FakeStream(None))
+    out = server.launch("kwirte", wait_s=2)
+    assert not out.startswith("launched")
+    assert "Hyprland does not report whether the command ran" in out
+    assert verbs.exit_for("launch", out) == verbs.EXIT_NORESULT
+
+
 def test_wait_for_tool_matching(monkeypatch):
     hits = iter([("openwindow", {"address": "0xc", "class": "firefox", "title": "Docs"})])
 
@@ -428,3 +441,54 @@ def test_a_late_window_in_a_rehearsal_reaches_no_socket(monkeypatch, no_sleep, l
     monkeypatch.setattr(server, "_launch_token_of", lambda pid: token)
     REAL_NOTE_CLIENTS([dict(OURS, pid=5151)])
     assert sent == [] and launches.owned() == {server.hyprctl.window_key(dict(OURS, pid=5151))}
+
+
+# a window adopted late by its token, on the agent's workspace, gets what
+# launch gives one it waited for: focus_on_activate off, render_unfocused,
+# the hypruse-agent tag
+
+
+def _late_on(monkeypatch, workspace):
+    token, _ = _timed_out_launch(monkeypatch)
+    sent = []
+    monkeypatch.setattr(server.hyprctl, "dispatch", lambda *a: sent.append(a))
+    monkeypatch.setattr(server, "_launch_token_of", lambda pid: token)
+    late = dict(OURS, pid=5151, workspace={"id": workspace, "name": str(workspace)})
+    return late, sent
+
+
+def test_a_late_window_on_an_agent_workspace_is_calmed(monkeypatch, no_sleep, launches):
+    monkeypatch.setenv("HYPRUSE_BACKGROUND", "")
+    late, sent = _late_on(monkeypatch, 99)
+    REAL_NOTE_CLIENTS([late])
+    assert launches.owned() == {server.hyprctl.window_key(late)}
+    assert ("setprop", "address:0xo", "focus_on_activate", "0") in sent
+    assert ("setprop", "address:0xo", "render_unfocused", "1") in sent
+    assert ("tagwindow", "+hypruse-agent", "address:0xo") in sent
+
+
+@pytest.mark.parametrize("why", ["human's workspace", "background off", "dry run", "read-only"])
+def test_a_late_window_is_not_calmed_where_launch_would_not_or_could_not(
+        monkeypatch, no_sleep, launches, why):
+    monkeypatch.setenv("HYPRUSE_BACKGROUND", "0" if why == "background off" else "")
+    late, sent = _late_on(monkeypatch, 1 if why == "human's workspace" else 99)
+    if why == "dry run":
+        monkeypatch.setenv("HYPRUSE_DRYRUN", "1")
+    if why == "read-only":
+        monkeypatch.setenv("HYPRUSE_READONLY", "1")
+    REAL_NOTE_CLIENTS([late])
+    assert launches.owned() == {server.hyprctl.window_key(late)}
+    assert not [a for a in sent if a[0] in ("setprop", "tagwindow")]
+
+
+def test_a_late_window_that_cannot_be_calmed_raises_nothing(monkeypatch, no_sleep, launches):
+    # the adoption runs in every tool's known-window refresh, desktop included
+    monkeypatch.setenv("HYPRUSE_BACKGROUND", "")
+    late, _ = _late_on(monkeypatch, 99)
+
+    def broken(*a):
+        raise RuntimeError("compositor gone")
+
+    monkeypatch.setattr(server.hyprctl, "dispatch", broken)
+    REAL_NOTE_CLIENTS([late])
+    assert launches.owned() == {server.hyprctl.window_key(late)}

@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import socket
+from collections.abc import Callable
 from typing import Any
 
 from hypruse import journal
@@ -37,6 +38,30 @@ from hypruse import journal
 
 class HyprctlError(RuntimeError):
     """hyprctl failed, returned an error, or is unreachable."""
+
+
+class RequestRefused(HyprctlError):
+    """hypruse refused to send a request, so nothing reached Hyprland. Still a
+    HyprctlError, so every handler of a failed call catches it as before; it
+    is told apart where that matters: dispatch() does not re-probe the
+    config manager over it, the CLI exits 3 (refused) instead of 1, and the
+    journal records it as refused."""
+
+
+def refuse_argument(text: str) -> None:
+    """Refuse, before a dry run returns its plan, an argument that _run or
+    lua_str would refuse when the request is built: a NUL byte, which no
+    request can carry."""
+    if "\0" in text:
+        raise RequestRefused("a NUL byte cannot be sent to Hyprland")
+
+
+# Hyprland batches only a request that STARTS with [[BATCH]]: 0.57 checks
+# the raw request (S1.cpp dispatch), 0.56 and older the command after the
+# flags. hypruse's requests start with their flags, a "/" and one of its own
+# command words, so no argument can make a batch.
+_COMMAND = re.compile(r"[a-z]+")
+_TIMEOUT_S = 5.0  # hyprctl's own read timeout
 
 
 def socket_path() -> str:
@@ -49,19 +74,24 @@ def socket_path() -> str:
     return os.path.join(runtime, "hypr", sig, ".socket.sock")
 
 
-def _request(request: str, what: str) -> str:
+def _request(request: str, what: str, batch: bool = False) -> str:
     """Send one request and read the reply until Hyprland closes the
-    connection, as hyprctl does; a reply starting "error:" is a failure,
-    which is hyprctl's exit status 7."""
+    connection, as hyprctl does. The write side is shut after the request:
+    Hyprland 0.56 and older read in 1023-byte steps until a short one, and
+    without the end of input a request of exactly that many bytes would hold
+    the compositor until the timeout. A reply starting "error:" is a failure
+    (hyprctl's exit status 7), except for a batch, whose caller reads each
+    command's answer itself."""
     if "\0" in request:
-        raise HyprctlError("a NUL byte cannot be sent to Hyprland")
+        raise RequestRefused("a NUL byte cannot be sent to Hyprland")
     path = socket_path()
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(5)
+    sock.settimeout(_TIMEOUT_S)
     chunks: list[bytes] = []
     try:
         sock.connect(path)
         sock.sendall(request.encode("utf-8", "surrogateescape"))
+        sock.shutdown(socket.SHUT_WR)
         while chunk := sock.recv(65536):
             chunks.append(chunk)
     except TimeoutError as exc:
@@ -75,7 +105,7 @@ def _request(request: str, what: str) -> str:
     # a title or class is the client's own bytes: an invalid one must not
     # make the whole desktop unreadable
     out = b"".join(chunks).decode("utf-8", errors="replace").strip()
-    if out.startswith("error:"):
+    if not batch and out.startswith("error:"):
         raise HyprctlError(f"hyprctl {what}: {out}")
     return out
 
@@ -85,8 +115,10 @@ def _run(*args: str) -> str:
     words (flags, a "/", the command and its arguments joined by spaces),
     written to the socket. The command is always one of hypruse's own fixed
     words, so free text in an argument stays an argument: Hyprland batches
-    only a request that STARTS with [[BATCH]], which only batch_query
-    builds, from its own query names."""
+    only a request that STARTS with [[BATCH]], which only a "--batch" first
+    word builds, from commands hypruse assembled itself."""
+    if any("\0" in a for a in args):
+        raise RequestRefused("a NUL byte cannot be sent to Hyprland")
     rest = list(args)
     flags = ""
     while rest and rest[0] == "-j":
@@ -95,16 +127,15 @@ def _run(*args: str) -> str:
     what = " ".join(args)
     if rest and rest[0] == "--batch":
         if any(ch in rest[1] for ch in "[]") or len(rest) != 2:
-            raise HyprctlError("a batch is only queries hypruse names")
-        return _request("[[BATCH]]" + rest[1], what)
-    if not rest or not _COMMAND.fullmatch(rest[0]):
+            raise HyprctlError("a batch is only commands hypruse builds")
+        return _request("[[BATCH]]" + rest[1], what, batch=True)
+    # only the first word is the command: a query passes its arguments in
+    # the same argv word (`getoption misc:focus_on_activate`)
+    if not rest or not _COMMAND.fullmatch(rest[0].split(" ", 1)[0]):
         # Hyprland strips the flags and matches the command by prefix, so a
         # first word of "[[BATCH]]..." would still make a batch
         raise HyprctlError(f"hyprctl {what}: not a hyprctl command")
     return _request(f"{flags}/{' '.join(rest)}", what)
-
-
-_COMMAND = re.compile(r"[a-z]+")
 
 
 def query(command: str) -> Any:
@@ -116,14 +147,24 @@ def query(command: str) -> Any:
         raise HyprctlError(f"unparseable hyprctl -j {command} output: {out[:200]!r}") from exc
 
 
+def _batch_spec(commands: list[str]) -> str:
+    """Commands joined for one [[BATCH]] request. Hyprland 0.57 splits a
+    batch on ';' and reads a backslash as an escape, and 0.56 and older do
+    not split inside [brackets], so a command holding any of these would
+    split one way on one version and another way on the next: refused, not
+    escaped. The message never repeats a command: one may name typed keys."""
+    if any(ch in c for c in commands for ch in ";[]\\\0"):
+        raise HyprctlError("a batched hyprctl command may not contain ; [ ] \\ or a NUL byte")
+    return " ; ".join(commands)
+
+
 def batch_query(commands: list[str]) -> list[Any]:
-    """Run several JSON queries in ONE hyprctl invocation (one fork, one
-    socket round-trip) instead of one per command, ~4x faster for the
-    snapshot. hyprctl concatenates the JSON documents, so split them by
+    """Run several JSON queries in ONE request instead of one per command.
+    Hyprland joins the JSON documents with blank lines, so split them by
     decoding successive values."""
-    if any(not _COMMAND.fullmatch(c.split(" ", 1)[0]) or ";" in c for c in commands):
+    if any(not _COMMAND.fullmatch(c.split(" ", 1)[0]) for c in commands):
         raise HyprctlError("batch_query takes hyprctl query names")
-    spec = " ; ".join(f"j/{c}" for c in commands)
+    spec = _batch_spec([f"j/{c}" for c in commands])
     out = _run("--batch", spec)
     decoder = json.JSONDecoder()
     vals: list[Any] = []
@@ -229,7 +270,7 @@ def lua_str(text: str) -> str:
     newline, rewrite CRLF, and end early on a closing bracket in the
     content, which turns the rest of the payload into code."""
     if "\0" in text:
-        raise HyprctlError("a NUL byte cannot be sent to hyprctl")
+        raise RequestRefused("a NUL byte cannot be sent to hyprctl")
     body = "".join(
         chr(b) if b in _LUA_LITERAL else f"\\{b:03d}" for b in text.encode("utf-8")
     )
@@ -277,6 +318,9 @@ _LUA_FULLSCREEN_MODES = {"0": "fullscreen", "1": "maximized"}
 
 
 def _lua_fullscreen(mode: str = "0", window: str = "") -> str:
+    # window= toggles that window without focusing it: hlWindowFullscreen
+    # hands it to the dispatcher as the window to act on (0.56 and 0.57).
+    # The legacy dispatcher has no such argument; see _legacy_request.
     name = _LUA_FULLSCREEN_MODES.get(mode)
     if name is None:
         raise HyprctlError(f"fullscreen {mode}: expected 0 (fullscreen) or 1 (maximized)")
@@ -309,10 +353,58 @@ def _lua_sendshortcut(arg: str) -> str:
     if len(fields) != 3:
         raise ValueError(f"expected mods, key, window; got {len(fields)} fields")
     mods, key, window = fields
+    # no window: Hyprland moves no focus and hands the key to the keyboard focus
+    target = f", window = {lua_str(window)}" if window else ""
+    return f"hl.dsp.send_shortcut({{ mods = {lua_str(mods)}, key = {lua_str(key)}{target} }})"
+
+
+def _lua_setprop(window: str, prop: str, value: str) -> str:
+    # Hyprland takes the value only as a string and parses it per property:
+    # "0" and "1" for the booleans
     return (
-        f"hl.dsp.send_shortcut({{ mods = {lua_str(mods)}, key = {lua_str(key)}, "
+        f"hl.dsp.window.set_prop({{ prop = {lua_str(prop)}, value = {lua_str(value)}, "
         f"window = {lua_str(window)} }})"
     )
+
+
+def _lua_pin(window: str = "") -> str:
+    target = f", window = {lua_str(window)}" if window else ""
+    return f'hl.dsp.window.pin({{ action = "toggle"{target} }})'
+
+
+def _window_vector(arg: str) -> tuple[int, int, str]:
+    """The `exact X Y,WINDOW` argument of the legacy movewindowpixel and
+    resizewindowpixel, as two integers and a window selector. Only the
+    absolute form hypruse sends is taken, and the numbers go into the Lua
+    source unquoted, so anything that is not an integer is refused here
+    rather than spliced in."""
+    vector, _, window = arg.partition(",")
+    exact, x, y = vector.split()
+    if exact != "exact":
+        raise ValueError(f"expected 'exact X Y', got {vector!r}")
+    return int(x), int(y), window
+
+
+def _lua_movewindowpixel(arg: str) -> str:
+    # the x, y form of hl.dsp.window.move is absolute (relative defaults to
+    # false) and in global layout pixels, the space hyprctl reports `at` in
+    x, y, window = _window_vector(arg)
+    target = f", window = {lua_str(window)}" if window else ""
+    return f"hl.dsp.window.move({{ x = {x}, y = {y}{target} }})"
+
+
+def _lua_resizewindowpixel(arg: str) -> str:
+    # hl.dsp.window.resize calls the new width and height x and y
+    w, h, window = _window_vector(arg)
+    target = f", window = {lua_str(window)}" if window else ""
+    return f"hl.dsp.window.resize({{ x = {w}, y = {h}{target} }})"
+
+
+def _lua_togglespecialworkspace(name: str = "") -> str:
+    # the bare name, as the legacy dispatcher takes it: Hyprland adds the
+    # `special:` prefix itself, so "special:term" would name
+    # special:special:term. No name is its unnamed one, special:special.
+    return f"hl.dsp.workspace.toggle_special({lua_str(name or 'special')})"
 
 
 _LUA_DISPATCH = {
@@ -326,6 +418,11 @@ _LUA_DISPATCH = {
     "togglefloating": _lua_togglefloating,
     "tagwindow": _lua_tagwindow,
     "sendshortcut": _lua_sendshortcut,
+    "setprop": _lua_setprop,
+    "pin": _lua_pin,
+    "movewindowpixel": _lua_movewindowpixel,
+    "resizewindowpixel": _lua_resizewindowpixel,
+    "togglespecialworkspace": _lua_togglespecialworkspace,
 }
 
 
@@ -360,8 +457,24 @@ def eval_lua(code: str) -> None:
 # --- acting -----------------------------------------------------------------
 
 
+def _legacy_request(name: str, args: tuple[str, ...]) -> tuple[str, ...]:
+    """The argv of a legacy dispatcher call. The hyprlang `fullscreen` takes
+    only a mode and set or unset, and acts on the focused window: it reads
+    a window in the second word as neither, does nothing, and answers "ok"
+    (DispatcherTranslator.cpp in 0.56). So a window for it is refused here,
+    where both the first attempt and the retry after a config manager
+    change pass, rather than sent to be ignored while the reply claims the
+    toggle."""
+    if name == "fullscreen" and len(args) > 1:
+        raise RequestRefused(
+            "the hyprlang config manager's fullscreen dispatcher works only on the "
+            "focused window and has no way to name another"
+        )
+    return (name, *args)
+
+
 def _dispatch_as(prov: str, name: str, args: tuple[str, ...]) -> None:
-    request = (lua_dispatch(name, args),) if prov == LUA else (name, *args)
+    request = (lua_dispatch(name, args),) if prov == LUA else _legacy_request(name, args)
     out = _run("dispatch", *request)
     if out != "ok":
         raise HyprctlError(f"dispatch {name} {' '.join(args)}: {out}")
@@ -380,22 +493,72 @@ def dispatch(name: str, *args: str) -> None:
     was = provider()
     try:
         _dispatch_as(was, name, args)
+    except RequestRefused:
+        raise  # nothing was sent, so there is no manager change to look for
     except HyprctlError:
-        # The failure may be that the session changed manager under us.
-        # Retry only when a re-probe says so, and only when that re-probe
-        # actually reached the compositor: provider() answers hyprlang on an
-        # unreachable one, and a guess is not evidence the manager moved. It
-        # matters because the failure could equally have been the compositor
-        # going quiet mid-call, where a retry would repeat a dispatch that
-        # did land. When the answer really did move, the first attempt was
-        # in the wrong language and inert (a legacy string does not parse as
-        # Lua, and an escaped Lua expression is not a dispatcher name), so
-        # there is nothing to repeat.
-        forget_provider()
-        now = provider()
-        if now == was or _provider is None:
+        # the failure may be that the session changed manager under us
+        if not _provider_moved(was):
             raise
-        _dispatch_as(now, name, args)
+        _dispatch_as(provider(), name, args)
+
+
+def focus_and_fullscreen(window: str, mode: str,
+                         landed: Callable[[], None] | None = None) -> None:
+    """Focus a window and toggle fullscreen (mode "0") or maximize ("1") on
+    it, the toggle in ONE batch request with a focus. For the hyprlang
+    config manager, whose fullscreen dispatcher acts only on the focused
+    window: as two requests, a focus change of the human's between them
+    would turn the toggle onto their window. Hyprland runs a batch inside
+    one event-loop step, where nothing of theirs can land.
+
+    Hyprland also runs every command of a batch, so a focus that failed
+    there would leave the toggle on whatever window had the focus. The
+    window is therefore focused on its own first, and when that fails (it
+    closed in between, say) this raises and toggles nothing, as 0.16.0's
+    two requests did. Only a window that closes between that focus and the
+    batch can still leave the toggle on the focused window, and the error
+    says so. Raises unless every answer is "ok".
+
+    `landed` runs between that focus and the batch, to refuse when the focus
+    did not move to the window: Hyprland answers "ok" to a focuswindow that
+    a lock or a launcher kept from landing, and the batch would then toggle
+    the window that kept it. When it raises, no toggle is sent."""
+    journal.refuse_if_dry("dispatch fullscreen")
+    dispatch("focuswindow", window)
+    if landed is not None:
+        landed()
+    prov = provider()
+    calls = (("focuswindow", (window,)), ("fullscreen", (mode,)))
+    spec = _batch_spec([
+        "dispatch " + (lua_dispatch(n, a) if prov == LUA else " ".join(_legacy_request(n, a)))
+        for n, a in calls
+    ])
+    out = _run("--batch", spec)
+    answers = [a.strip() for a in out.split(_BATCH_REPLY_SEP)] if out else []
+    if answers == ["ok", "ok"]:
+        return
+    if len(answers) == 2 and answers[0] != "ok" and answers[1] == "ok":
+        raise HyprctlError(
+            f"Hyprland did not focus {window} ({answers[0]}), and its fullscreen toggle went "
+            "to the focused window"
+        )
+    raise HyprctlError(
+        f"focuswindow {window}, then fullscreen {mode}: {' | '.join(answers) or 'no answer'}"
+    )
+
+
+def _provider_moved(was: str) -> bool:
+    """After a request in `was`'s language failed: re-probe the config
+    manager and say whether it really moved. Only a re-probe that reached
+    the compositor counts: provider() answers hyprlang on an unreachable
+    one, and a guess is not evidence the manager moved. It matters because
+    the failure could equally have been the compositor going quiet mid-call,
+    where a retry would repeat a dispatch that did land. When the answer
+    really did move, the first attempt was in the wrong language and inert
+    (a legacy string does not parse as Lua, and an escaped Lua expression is
+    not a dispatcher name), so there is nothing to repeat."""
+    forget_provider()
+    return provider() != was and _provider is not None
 
 
 # What send_shortcut accepts in each of its three fields. They travel as ONE
@@ -408,11 +571,32 @@ def dispatch(name: str, *args: str) -> None:
 # ignores its field limit, which is an accident, not a contract. So the
 # fields are held to the grammar hypruse itself produces, here, the one
 # place every sendshortcut goes through.
-KEYSYM_NAME = re.compile(r"[A-Za-z0-9_]+")
+# A name of digits alone is no keysym name: Hyprland reads two or more
+# digits as a keycode, and one from 272 up as a mouse button, which a
+# caller's key must never become. A single digit is the digit key.
+KEYSYM_NAME = re.compile(r"(?![0-9]+\Z)[A-Za-z0-9_]+|[0-9]")
 SHORTCUT_MODS = frozenset(
     {"SHIFT", "CAPS", "CTRL", "CONTROL", "ALT", "MOD2", "MOD3", "SUPER", "WIN", "LOGO",
      "MOD4", "META", "MOD5"})
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+# The key field also takes `code:N`, the keycode keymap names a key by where
+# Hyprland would find another key under its name. Only hypruse's own key
+# mapping produces it: KEYSYM_NAME, which a caller's combo is held to, has
+# no ":".
+_SHORTCUT_KEY = re.compile(rf"{KEYSYM_NAME.pattern}|code:[0-9]+")
+
+
+def _check_shortcut(mods: str, key: str, address: str, *, focus: bool = False) -> None:
+    """Hold one key's three fields to that grammar. An empty address sends to
+    the keyboard focus, taken only where `focus` says the caller means it.
+    The message never repeats the key: on the typing path it names a typed
+    character."""
+    if not _SHORTCUT_KEY.fullmatch(key):
+        raise RequestRefused("sendshortcut: the key is not a keysym name")
+    if mods and not set(mods.split(" ")) <= SHORTCUT_MODS:
+        raise RequestRefused("sendshortcut: the modifiers are not Hyprland modifier names")
+    if not (_ADDRESS.fullmatch(address) or (focus and address == "")):
+        raise RequestRefused(f"sendshortcut: {address!r} is not a window address")
 
 
 def window_key(client: Any) -> str | None:
@@ -444,39 +628,165 @@ def send_shortcut(mods: str, key: str, address: str) -> None:
     """Send one key, with modifiers, to a window without focusing it.
     Hyprland moves keyboard focus to the window, sends the key and restores
     focus inside one event-loop step (Actions::pass), so the human's own
-    keys cannot interleave. Refuse an XWayland target before calling this:
-    between two XWayland windows Hyprland delivers to the focused one.
+    keys cannot interleave. Only send to an XWayland window that is itself
+    focused: between two XWayland windows Hyprland delivers to the focused
+    one.
 
     `mods` is space-separated Hyprland modifier names, `key` one keysym
-    name, `address` a window address; anything else is refused before
-    Hyprland is asked (see KEYSYM_NAME). Not echoed: on the typing path a
-    key names a typed character."""
-    if not KEYSYM_NAME.fullmatch(key):
-        raise HyprctlError("sendshortcut: the key is not a keysym name")
-    if mods and not set(mods.split(" ")) <= SHORTCUT_MODS:
-        raise HyprctlError("sendshortcut: the modifiers are not Hyprland modifier names")
-    if not _ADDRESS.fullmatch(address):
-        raise HyprctlError(f"sendshortcut: {address!r} is not a window address")
+    name (or `code:N`), `address` a window address; anything else is
+    refused before Hyprland is asked (see KEYSYM_NAME). Not echoed: on the
+    typing path a key names a typed character."""
+    _check_shortcut(mods, key, address)
     dispatch("sendshortcut", f"{mods}, {key}, address:{address}")
 
 
+def set_prop(address: str, prop: str, value: str) -> None:
+    """Set one of a window's properties at runtime: the `setprop`
+    dispatcher, `hl.dsp.window.set_prop` under Lua (Hyprland 0.53 and later
+    for the snake_case names). A value set this way outranks every window
+    rule, and a config reload leaves it in place: a reload re-applies rule
+    values and unsets nothing set here."""
+    dispatch("setprop", f"address:{address}", prop, value)
+
+
+# Keys for a window in the background go out as sendshortcut dispatches in
+# one [[BATCH]] request per KEYS_PER_BATCH keys, not one request each (and,
+# before the socket, one hyprctl process each). Hyprland runs a batch in
+# order inside one event-loop step and answers every command, so each
+# answer is the receipt for one key. 64 keeps that step short, since the
+# human's own input waits behind it, and a request near 7 KB on the Lua
+# path; computer-use-linux settled on the same size.
+KEYS_PER_BATCH = 64
+_BATCH_REPLY_SEP = "\n\n\n"  # Hyprland joins a batch's answers with it
+
+
+class KeysUnconfirmed(HyprctlError):
+    """send_shortcuts stopped before Hyprland confirmed every key. The first
+    `confirmed` keys arrived, in order. With `unsure` 0, Hyprland refused
+    the next key and every key after it in its batch, so none of the rest
+    arrived; otherwise up to `unsure` keys after the confirmed ones may
+    have. The message never names a key: keys spell out typed text."""
+
+    def __init__(self, confirmed: int, unsure: int) -> None:
+        self.confirmed, self.unsure = confirmed, unsure
+        super().__init__(f"{confirmed} keys confirmed, {unsure} unconfirmed")
+
+
+def _shortcut_command(prov: str, mods: str, key: str, address: str) -> str:
+    if not address and prov != LUA:
+        # Hyprland 0.56 splits `MODS, KEY,` with CVarList2, which keeps no
+        # empty argument after the last comma, and refuses the two it gets
+        raise ValueError("a hyprland.conf sendshortcut needs a window: Hyprland 0.56 "
+                         "refuses one with none as invalid args")
+    _check_shortcut(mods, key, address, focus=True)
+    arg = f"{mods}, {key}, address:{address}" if address else f"{mods}, {key},"
+    return "dispatch " + (
+        lua_dispatch("sendshortcut", (arg,)) if prov == LUA else f"sendshortcut {arg}"
+    )
+
+
+def _key_answers(prov: str, chunk: list[tuple[str, str]], address: str) -> list[str] | None:
+    """Hyprland's answer to each key of one batch, in order, or None when
+    there is no answer to read (a timeout, a broken connection)."""
+    spec = _batch_spec([_shortcut_command(prov, mods, key, address) for mods, key in chunk])
+    try:
+        out = _run("--batch", spec)
+    except RequestRefused:
+        raise  # hypruse sent nothing, so no key arrived; the message names no key
+    except HyprctlError:  # its message holds the request, which names typed keys
+        return None
+    return [a.strip() for a in out.split(_BATCH_REPLY_SEP)] if out else []
+
+
+def send_shortcuts(chords: list[tuple[str, str]], address: str) -> None:
+    """Send keys, each (mods, key), to a window without focusing it: the
+    batched send_shortcut, with its rules (only to an XWayland window that
+    is itself focused). With no address, Hyprland moves no focus and hands
+    each key to whatever surface has the keyboard; only a Lua session takes
+    that, and on a hyprland.conf one it raises ValueError before sending
+    anything. Either way the keys go
+    past Hyprland's bind manager, so no compositor bind runs on them.
+    Raises KeysUnconfirmed, saying how many keys arrived, as soon as
+    Hyprland's answers stop being "ok", and sends nothing after that. Every
+    chord is held to send_shortcut's grammar before the first batch goes,
+    so a refused one leaves nothing half typed."""
+    journal.refuse_if_dry("dispatch sendshortcut")
+    for mods, key in chords:
+        _check_shortcut(mods, key, address, focus=True)
+    prov, retried, done = provider(), False, 0
+    while done < len(chords):
+        chunk = chords[done : done + KEYS_PER_BATCH]
+        answers = _key_answers(prov, chunk, address)
+        if answers is None:  # no receipt at all: any key of this batch may have landed
+            raise KeysUnconfirmed(done, len(chunk))
+        ok = next((i for i, a in enumerate(answers) if a != "ok"), len(answers))
+        if ok == len(answers) == len(chunk):
+            done += ok
+            continue
+        # one answer per key and no "ok" after the first refusal: the rest of
+        # the batch was refused too, so nothing past the refusal arrived
+        exact = len(answers) == len(chunk) and "ok" not in answers[ok:]
+        if exact and ok == 0 and not retried and _provider_moved(prov):
+            # every key was in the wrong language for a session that changed
+            # config manager, and a wrong-language dispatch does nothing
+            prov, retried = provider(), True
+            continue
+        raise KeysUnconfirmed(done + ok, 0 if exact else len(chunk) - ok)
+
+
+def _typing_keyboard(kbs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The keyboard whose layout group counts: the main one, unless it is on
+    its first layout and another keyboard is not. `main` is only the device
+    the seat took last, and destroying a virtual keyboard (every wtype run,
+    every lock restore) can hand that to a button device nobody switched,
+    which would hide the human's second layout (see lock_state)."""
+    main = next(k for k in kbs if k.get("main"))
+    if int(main.get("active_layout_index") or 0):
+        return main
+    return next((k for k in kbs if int(k.get("active_layout_index") or 0)), main)
+
+
 def active_layout() -> tuple[str, str, str]:
-    """(layout, variant, options) of the main keyboard; ("us", "", "") if unknown."""
+    """(layout, variant, options) of the keyboard the human types on
+    (_typing_keyboard); ("us", "", "") if unknown."""
     with contextlib.suppress(Exception):
-        kb = next(k for k in query("devices")["keyboards"] if k.get("main"))
+        kb = _typing_keyboard(query("devices")["keyboards"])
         layout = (kb.get("layout") or "us").split(",")[0]
         variant = (kb.get("variant") or "").split(",")[0]
         return layout, variant, kb.get("options") or ""
     return "us", "", ""
 
 
-def layout_group() -> tuple[int, int]:
-    """(index, count) of the main keyboard's active layout; (0, 1) if unknown.
-    sendshortcut needs the first: Hyprland finds a key on the layout in use
-    but delivers it with layout group 0, so on any other the app reads a
-    different character."""
+def lock_state() -> tuple[bool, bool, int] | None:
+    """(Caps Lock, Num Lock, layout index) of the keyboard the human types
+    on, for the focused app; None if unknown. Hyprland reports the locks
+    as its Lock and Mod2 modifiers.
+
+    Each keyboard keeps locks of its own, and `main` is only the one the
+    seat took last. Destroying a virtual keyboard, as every wtype run and
+    every lock restore does, makes the LAST keyboard in the list the
+    seat's (CInputManager::destroyKeyboard), on a laptop a button device
+    such as thinkpad-extra-buttons that never sees Caps Lock. So a lock is
+    on when any keyboard has it on, which is how Hyprland merges them when
+    it enters a surface (CSeatManager::setKeyboardFocus). The layout is
+    main's, unless main is on the first one and another keyboard is not:
+    a keyboard nobody switched stays on the first layout."""
     with contextlib.suppress(Exception):
-        kb = next(k for k in query("devices")["keyboards"] if k.get("main"))
+        kbs = query("devices")["keyboards"]
+        main = next(k for k in kbs if k.get("main"))
+        groups = (int(k.get("active_layout_index") or 0) for k in [main, *kbs])
+        return (any(k.get("capsLock") for k in kbs), any(k.get("numLock") for k in kbs),
+                next((g for g in groups if g), 0))
+    return None
+
+
+def layout_group() -> tuple[int, int]:
+    """(index, count) of the active layout of the keyboard the human types
+    on (_typing_keyboard); (0, 1) if unknown. sendshortcut needs the first:
+    Hyprland finds a key on the layout in use but delivers it with layout
+    group 0, so on any other the app reads a different character."""
+    with contextlib.suppress(Exception):
+        kb = _typing_keyboard(query("devices")["keyboards"])
         count = len((kb.get("layout") or "us").split(","))
         return int(kb.get("active_layout_index") or 0), count
     return 0, 1
@@ -675,8 +985,25 @@ def select_client(window: str, clients: list[dict[str, Any]]) -> dict[str, Any]:
     raise WindowSelectError(f"no window matches {sel!r}; call desktop() for the current windows")
 
 
-def _window(c: dict[str, Any]) -> dict[str, Any]:
-    """Trim a hyprctl client to what a model needs to reason and act."""
+def _fullscreen_state(mode: Any) -> str | None:
+    """What a client's `fullscreen` field says: "fullscreen", "maximized",
+    or None. Hyprland reports an int since 0.42 (0 none, 1 maximized,
+    2 fullscreen) and a bool before. The two states are reported apart
+    because `hypr fullscreen` toggles real fullscreen: a maximized window
+    read as fullscreen and "undone" that way went fullscreen instead."""
+    if isinstance(mode, bool):
+        return "fullscreen" if mode else None
+    if not isinstance(mode, int):
+        return None
+    if mode >= 2:
+        return "fullscreen"
+    return "maximized" if mode == 1 else None
+
+
+def _window(c: dict[str, Any], monitor_names: dict[Any, str] | None = None) -> dict[str, Any]:
+    """Trim a hyprctl client to what a model needs to reason and act. The
+    flags appear only where they apply, so an ordinary window costs its
+    monitor and stable id and nothing more."""
     win: dict[str, Any] = {
         "address": c["address"],
         "workspace": workspace_ref(c.get("workspace")),
@@ -687,20 +1014,31 @@ def _window(c: dict[str, Any]) -> dict[str, Any]:
         "floating": c.get("floating", False),
         "pid": c.get("pid"),
     }
-    # flags only when true, to keep the snapshot token-lean. xwayland
-    # matters for what reaches the app (background keys between two
-    # XWayland windows, games that ignore warps); pinned for what covers
-    # what. fullscreen is an int enum since Hyprland 0.42 (0 none /
-    # 1 maximized / 2 fullscreen), bool before; an inactive group tab is
-    # hidden: true before 0.56 and visible: false since
-    if c.get("xwayland"):
-        win["xwayland"] = True
-    if c.get("fullscreen"):
-        win["fullscreen"] = True
-    if c.get("pinned"):
-        win["pinned"] = True
-    if c.get("hidden") or c.get("visible") is False:
+    monitor = (monitor_names or {}).get(c.get("monitor"))
+    if monitor is not None:
+        win["monitor"] = monitor
+    if c.get("stableId"):
+        # Hyprland's id for this window for the whole session; an address is
+        # a heap pointer that a later window can reuse (#11)
+        win["stable_id"] = str(c["stableId"])
+    state = _fullscreen_state(c.get("fullscreen"))
+    if state is not None:
+        win[state] = True
+    if c.get("hidden"):
         win["hidden"] = True
+    # not drawn where it sits: an inactive tab of a group (Hyprland 0.56+;
+    # older releases set `hidden`), or a window behind a fullscreen one. A
+    # window on a workspace no monitor shows still reads visible, so this
+    # never means "off screen"; the workspace's `visible` says that.
+    if c.get("visible") is False:
+        win["visible"] = False
+    for flag in ("pinned", "xwayland"):
+        if c.get(flag):
+            win[flag] = True
+    if c.get("grouped"):
+        win["grouped"] = list(c["grouped"])  # every tab of its group, itself included
+    if c.get("tags"):
+        win["tags"] = list(c["tags"])
     return win
 
 
@@ -742,8 +1080,9 @@ LAYER_LEVELS = ("background", "bottom", "top", "overlay")
 # `auth` is a polkit prompt drawn as a layer rather than a window, which a
 # shell-integrated agent does, so the window class interlock
 # (trust._AUTH_CLASSES) never sees it. Shells put their own name first
-# (omarchy-polkit, quickshell:polkit in end-4's dots, dms:polkit-auth-surface),
-# so "polkit" is matched anywhere in the namespace, before any other kind.
+# (omarchy-polkit, quickshell:polkit in end-4's dots, dms:polkit-auth-surface in
+# dux-shell, formerly DankMaterialShell), so "polkit" is matched anywhere in
+# the namespace, before any other kind.
 #
 # The omarchy-* names are Omarchy 4's Quickshell surfaces (omacom/omarchy
 # shell/plugins): its menu, pickers, bar popups, reminders and network
@@ -752,24 +1091,43 @@ LAYER_LEVELS = ("background", "bottom", "top", "overlay")
 # and a click dismisses it, so it is its own kind rather than a lock: the
 # real lock is a session lock, which trust.session_locked() detects.
 #
+# The Quickshell-era shells (end-4's quickshell:*, dux-shell's dms:*,
+# caelestia-*, noctalia-*) are listed by exact namespace, each checked in the
+# shell's source (tests/fixtures/shell-layers.json has file and line). The rule
+# for a grabbing kind: the shell creates the surface on open and destroys it
+# on close, and Hyprland 0.57+ lists mapped layers only. A surface that stays
+# mapped (caelestia-drawers holds Caelestia's bar AND its launcher; dms:bar)
+# is never a grabbing kind, or every keystroke on that shell would be refused.
+#
 # The noctalia-* names are Noctalia 5.3's (src/shell, src/capture,
 # src/idle). A panel it opens and closes (the app launcher, the control
-# center, its polkit prompt) is a `noctalia-panel` layer that takes the
-# keyboard exclusively; on Hyprland it uses the compositor's focus-grab
-# protocol, not the `noctalia-panel-click-shield` it lays over the screen
-# elsewhere (PanelManager::activateClickShield returns early), so the panel
-# itself is the launcher, as are the shield, a panel attached to the bar,
-# the overview launcher, the window switcher, the screenshot region and the
-# annotation overlay. Two things the layer list cannot tell apart: its
-# polkit prompt is a `noctalia-panel` like the launcher, so it reads as a
-# launcher, never as `auth`; and a persistent panel (a plugin's
-# `persistent = true`), which stays open beside the apps and takes the
-# keyboard only on demand, shares that name and reads as a launcher too.
-# Its desktop-widget editors take the keyboard on demand (`panel`, noted).
-# Its bar, dock, notifications, OSD, screen and hot corners, desktop
+# center, its polkit prompt) is a `noctalia-panel` layer, or a
+# `noctalia-attached-panel` beside the bar, that takes the keyboard
+# exclusively; on Hyprland it uses the compositor's focus-grab protocol, not
+# the `noctalia-panel-click-shield` it lays over the screen elsewhere
+# (PanelManager::activateClickShield returns early). The layer list cannot
+# tell its polkit prompt from its launcher, so both panel names read as
+# `panel`: a keyboard grab that may be a credential prompt. A persistent
+# panel (a plugin's `persistent = true`), which stays open beside the apps
+# and takes the keyboard only on demand, shares the name and reads the same.
+# The shield, the overview launcher, the window switcher, the screenshot
+# region, the color picker and the annotation overlay are launchers. Its
+# desktop-widget editors take the keyboard on demand (`editor`, noted
+# only). Its bar, dock, notifications, OSD, screen and hot corners, desktop
 # widgets, backdrop and idle dimming take no keyboard. Its lock is a
 # session lock.
 _AUTH_MARK = "polkit"
+
+# Namespaces whose name says nothing about what they hold. Noctalia draws
+# every floating panel, its polkit prompt included, on one of these two, so
+# an open one is treated as a possible credential prompt ("panel"); dux-shell's
+# Wi-Fi password modal is a credential prompt outright.
+_EXACT_KINDS = {
+    "noctalia-panel": "panel",
+    "noctalia-attached-panel": "panel",
+    "dms:wifi-password": "auth",
+}
+
 _LAYER_KINDS = (
     (
         "launcher",
@@ -778,21 +1136,56 @@ _LAYER_KINDS = (
             "omarchy-menu", "omarchy-clipboard", "omarchy-emojis",
             "omarchy-image-selector", "omarchy-keyboard-panel", "omarchy-reminders",
             "omarchy-network-qr", "omarchy-network-speedtest", "omarchy-disk-speedtest",
+            "omarchy-speed-test", "omarchy-shutdown", "omarchy-dock-apps",
+            "omarchy-fingerprint",
+            # end-4 dots-hyprland (illogical-impulse and waffle)
+            "quickshell:overview", "quickshell:session", "quickshell:sidebarleft",
+            "quickshell:sidebarright", "quickshell:wallpaperselector",
+            "quickshell:regionselector", "quickshell:actioncenter",
+            "quickshell:wtaskview", "quickshell:wstartmenu",
+            "quickshell:wnotificationcenter",
+            # dux-shell (formerly DankMaterialShell): modals and the popout host
+            "dms:spotlight", "dms:popout", "dms:power-menu", "dms:clipboard",
+            "dms:workspace-overview", "dms:slideout", "dms:dock-folder-menu",
+            "dms:break-reminder", "dms:fade-to-lock", "dms:fade-to-dpms",
+            "dms:annotate", "dms:screenshot-markup", "dms:bar-editor",
+            "dms:desktop-widget-editor", "dms:lock-demo", "dms:profile-picker",
+            "dms:mux", "dms:qr-generator", "dms:switch-user-modal",
+            "dms:network-info", "dms:bluetooth-pairing", "dms:keybinds",
+            "dms:power-profiles", "dms:color-picker", "dms:filebrowser",
+            "dms:input-modal", "dms:confirm-modal", "dms:notification-center-modal",
+            "dms:wifi-qrcode", "dms:icc-profile-info", "dms:modal",
+            # Caelestia
+            "caelestia-area-picker",
+            # Noctalia: the two panel names themselves are exact kinds above;
+            # these prefixes catch the click shield laid over the screen
             "noctalia-panel", "noctalia-attached-panel",
             "noctalia-overview-launcher", "noctalia-window-switcher",
-            "noctalia-screenshot-region", "noctalia-annotate",
+            "noctalia-screenshot-region", "noctalia-annotate", "noctalia-color-picker",
         ),
     ),
-    ("panel", ("noctalia-desktop-widgets-editor", "noctalia-lockscreen-widgets-editor")),
-    ("bar", ("waybar", "hyprpanel", "ags-", "bar", "omarchy-bar", "noctalia-bar",
-             "noctalia-dock")),
-    ("notifications", ("mako", "dunst", "swaync", "notification", "omarchy-notifications",
-                       "noctalia-notification", "noctalia-osd")),
+    ("editor", ("noctalia-desktop-widgets-editor", "noctalia-lockscreen-widgets-editor")),
+    (
+        "bar",
+        (
+            "waybar", "hyprpanel", "ags-", "bar", "omarchy-bar", "omarchy-dock",
+            "quickshell:bar", "dms:bar", "dms:dankisland", "dms:dock", "noctalia-bar",
+            "noctalia-dock",
+        ),
+    ),
+    (
+        "notifications",
+        (
+            "mako", "dunst", "swaync", "notification", "omarchy-notifications",
+            "quickshell:notificationpopup", "dms:notification-popup", "noctalia-notification",
+            "noctalia-osd",
+        ),
+    ),
     ("decoration", ("noctalia-screen-corner", "hot_corner_", "noctalia-desktop-widget-",
                     "noctalia-backdrop", "noctalia-idle-grace")),
     ("lock-preview", ("omarchy-lock-preview",)),
     ("lock", ("hyprlock", "swaylock", "lockscreen")),
-    ("osk", ("wvkbd", "squeekboard", "osk")),
+    ("osk", ("wvkbd", "squeekboard", "osk", "quickshell:osk")),
 )
 
 
@@ -800,6 +1193,9 @@ def layer_kind(namespace: str) -> str:
     ns = namespace.lower()
     if _AUTH_MARK in ns:
         return "auth"
+    exact = _EXACT_KINDS.get(ns)
+    if exact is not None:
+        return exact
     for kind, prefixes in _LAYER_KINDS:
         if any(ns.startswith(p) for p in prefixes):
             return kind
@@ -813,14 +1209,17 @@ def layer_kind(namespace: str) -> str:
 # POINTER input aimed at whatever its surface covers, and each is a seat
 # takeover a running `sequence` must notice. Bars and notification popups
 # are surfaces too, but not a takeover.
-FOCUS_STEALING_KINDS = frozenset({"auth", "launcher", "lock", "lock-preview", "osk"})
+FOCUS_STEALING_KINDS = frozenset({"auth", "launcher", "lock", "lock-preview", "osk", "panel"})
 
 # the subset that actually holds a keyboard grab, so synthetic keys reach
 # the layer no matter which window was focused
-KEYBOARD_GRABBING_KINDS = frozenset({"auth", "launcher", "lock", "lock-preview"})
+KEYBOARD_GRABBING_KINDS = frozenset({"auth", "launcher", "lock", "lock-preview", "panel"})
+
+# kinds the auth guard treats as a credential prompt: a "panel" may be one
+AUTH_LIKE_KINDS = frozenset({"auth", "panel"})
 
 # the kinds known to take no keyboard: any other layer mapped (an unknown
-# one, a panel) may hold it, since Hyprland gives the keyboard to a layer
+# one, a widget editor) may hold it, since Hyprland gives the keyboard to a layer
 # that asks for it on map, at any level, and its layer list does not say
 # which one has it
 KEYBOARD_QUIET_KINDS = frozenset({"bar", "notifications", "decoration", "osk"})
@@ -878,6 +1277,7 @@ def snapshot_from(
 ) -> dict[str, Any]:
     """Pure assembly of the desktop state, separated from IPC for testability."""
     visible = visible_workspaces(monitors)
+    monitor_names = {m["id"]: m["name"] for m in monitors if "id" in m}
     snap = {
         "monitors": [_monitor(m) for m in monitors],
         "workspaces": [
@@ -890,7 +1290,7 @@ def snapshot_from(
             }
             for w in sorted(workspaces, key=_workspace_order)
         ],
-        "windows": [_window(c) for c in clients if c.get("mapped", True)],
+        "windows": [_window(c, monitor_names) for c in clients if c.get("mapped", True)],
         "active_window": (active_window or {}).get("address"),
         "cursor": list(cursor) if cursor else None,
     }
@@ -952,10 +1352,10 @@ def lua_bind_kind(handler: str) -> tuple[bool, str]:
 
 
 # A bind on a device that is not the keyboard. `mouse` is the hyprlang
-# manager's own flag and a Lua config never sets it, so the key name has to
-# be read too. Prefixes, not bare words: `mouse_up`/`mouse_down` are the
-# scroll binds, and those DO carry a real dispatcher, so they stay listed
-# and use_bind still runs them.
+# manager's own flag; a 0.56 Lua config never sets it and 0.57 sets it for
+# button binds, so the key name has to be read too. Prefixes, not bare
+# words: `mouse_up`/`mouse_down` are the scroll binds, and those DO carry a
+# real dispatcher, so they stay listed and use_bind still runs them.
 _UNPRESSABLE_KEYS = ("mouse:", "switch:")
 
 

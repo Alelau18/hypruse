@@ -11,6 +11,7 @@ the record an agent leaves behind:
     hypruse journal  read back what an agent did (HYPRUSE_JOURNAL)
     hypruse replay   re-issue a journal's actions, dry by default
     hypruse skill    install the Agent Skill that teaches the verbs
+    hypruse a11y     read or flip the session-wide accessibility switch
 
 The tools themselves are verbs too (`hypruse desktop`, `hypruse click_ui
 Save`), for agents that run shell commands instead of MCP: see verbs.py.
@@ -226,9 +227,102 @@ def _check_accessibility() -> tuple[bool, str]:
     if webapps and not any(f in files for f in (_FLAG_FILES["chromium"],
                                                 _FLAG_FILES["google-chrome"])):
         where += " (a web app reads its browser's flags file)"
+    # Chrome builds a tree only from the flag plus an enabled bus (the
+    # switch or ACCESSIBILITY_ENABLED=1); either alone gives none, as the
+    # owner's check showed, which likely explains the flag doing nothing in #13
+    switch = a11y.session_switch()
+    if switch is False:
+        advice = (f"A tree needs both --force-renderer-accessibility in {where} and the session "
+                  "accessibility switch, which is off: add the flag, run `hypruse a11y on`")
+    elif switch is True:
+        advice = ("The session accessibility switch is on, so only the flag is missing: "
+                  f"add --force-renderer-accessibility to {where}")
+    else:
+        advice = f"Add --force-renderer-accessibility to {where}"
     return True, (
         f"{detail}; none from {', '.join(named)}, so click by name falls back to vision "
-        f"there. Add --force-renderer-accessibility to {where}, then restart the app"
+        f"there. {advice}, then restart the app"
+    )
+
+
+_A11Y_FLAG = "--force-renderer-accessibility"
+# the command each browser in _FLAG_FILES runs as on Arch and Omarchy
+_BROWSERS = (("chromium", "chromium"), ("google-chrome-stable", "google-chrome"),
+             ("brave", "brave-browser"))
+
+
+def _chromium_note() -> tuple[bool, str]:
+    """Informational: whether each installed Chromium-family browser is set
+    to build an accessibility tree, read from its flags file. The
+    accessibility line can only judge a browser window that is open."""
+    found = [(cmd, key) for cmd, key in _BROWSERS if shutil.which(cmd)]
+    if not found:
+        return True, "no Chromium-family browser found"
+    parts = []
+    for cmd, key in found:
+        where = _FLAG_FILES[key]
+        try:
+            lines = Path(where).expanduser().read_text().splitlines()
+        except OSError:
+            lines = []
+        words = [w for line in lines if not line.lstrip().startswith("#") for w in line.split()]
+        if any(w == _A11Y_FLAG or w.startswith(_A11Y_FLAG + "=") for w in words):
+            parts.append(f"{cmd}: {_A11Y_FLAG} is in {where}")
+        else:
+            parts.append(f"{cmd}: {where} has no {_A11Y_FLAG}, so click by name falls back "
+                         "to vision in it; add that line and restart it")
+    from hypruse import a11y
+
+    # the flag alone gives a Chromium app no tree while the switch is off
+    if a11y.session_switch() is False:
+        parts.append("the session accessibility switch is off, and Chromium apps need it "
+                     "as well as the flag: run `hypruse a11y on`")
+    return True, "; ".join(parts)
+
+
+def _window_prop(address: str, name: str) -> bool | None:
+    """One window property as getprop answers it; None when unreadable."""
+    from hypruse import hyprctl
+
+    with contextlib.suppress(Exception):
+        value = hyprctl.query(f"getprop address:{address} {name}").get(name)
+        if isinstance(value, int | bool):
+            return bool(value)
+    return None
+
+
+def _agent_window_note() -> tuple[bool, str]:
+    """Informational: the two Hyprland settings that decide whether a window
+    on the agent's workspaces can pull you to it or stop drawing while
+    hidden, read without changing anything. hypruse sets both on each
+    window it opens there (background.calm)."""
+    from hypruse import background, hyprctl
+
+    try:
+        option = hyprctl.query("getoption misc:focus_on_activate")
+    except Exception as exc:
+        return True, f"cannot read misc:focus_on_activate ({exc})"
+    on = option.get("int", option.get("bool")) if isinstance(option, dict) else None
+    if on is None:
+        head = "cannot read misc:focus_on_activate"
+    elif on:
+        head = ("misc:focus_on_activate is on, so an app that asks for focus takes you to it; "
+                "hypruse turns it off on each window it opens on an agent workspace")
+    else:
+        head = "misc:focus_on_activate is off"
+    try:
+        windows = [c for c in hyprctl.query("clients") or []
+                   if background.on_agent_workspace(c)]
+    except Exception:  # unreadable, or a malformed HYPRUSE_AGENT_WORKSPACES
+        return True, head
+    if not windows:
+        return True, f"{head}; no window on the agent's workspaces to check"
+    set_ = sum(1 for c in windows if background.calmed(c)
+               and _window_prop(c["address"], "focus_on_activate") is False)
+    drawing = sum(1 for c in windows if _window_prop(c["address"], "render_unfocused"))
+    return True, (
+        f"{head}; {len(windows)} window(s) on the agent's workspaces: {set_} set by hypruse "
+        f"(focus_on_activate off), {drawing} with render_unfocused on"
     )
 
 
@@ -238,7 +332,10 @@ def _mode_note() -> tuple[bool, str]:
 
     if flags.safety_flag("HYPRUSE_READONLY"):
         parts.append("READ-ONLY mode")
-    parts.append(f"screenshots: {os.environ.get('HYPRUSE_SCREENSHOT_MODE', 'file')} mode")
+    # the server's own reading of the value (server._image_mode): only `file`
+    # turns inline images off, so a typo reports the mode that will run
+    file_mode = os.environ.get("HYPRUSE_SCREENSHOT_MODE", "").strip().lower() == "file"
+    parts.append(f"screenshots: {'file' if file_mode else 'image'} mode")
     return True, ", ".join(parts)
 
 
@@ -261,6 +358,8 @@ CHECKS = (
     ("screenshot", _check_screenshot),
     ("window shots", _window_capture_note),
     ("accessibility", _check_accessibility),
+    ("chromium", _chromium_note),
+    ("agent windows", _agent_window_note),
     ("mode", _mode_note),
     ("skill", _skill_note),
 )
@@ -280,6 +379,62 @@ def doctor() -> int:
         print(f"\n{failures} check(s) failed. Fixes: {README_TROUBLESHOOTING}")
         return 1
     print("\nAll checks passed. hypruse is ready.")
+    return 0
+
+
+# --- a11y -------------------------------------------------------------------
+
+_A11Y_ON = (
+    "Qt 6 apps and Firefox build their trees now. Chromium, Chrome, Brave and Electron apps "
+    "read the switch once at startup and also need --force-renderer-accessibility in their "
+    "flags file, so add it and restart them. It stays on until you log out "
+    "(at-spi2-core 2.61 and later; older versions keep it until you turn it off), and a "
+    "screen reader that quits can turn it off sooner. Undo: hypruse a11y off"
+)
+_A11Y_OFF = "Apps that read it at startup keep their trees until they restart."
+
+
+def _onoff(value: bool | None) -> str:
+    return "unknown" if value is None else ("on" if value else "off")
+
+
+def a11y_cmd(state: str) -> int:
+    """`hypruse a11y [status|on|off]`: the session-wide accessibility switch
+    (org.a11y.Status.IsEnabled). It changes every app in the session, so it
+    is the owner's verb and never an MCP tool, and it is refused in read-only
+    mode and rehearsed in a dry run. The report is what the bus reads back
+    after the write, not what was asked for."""
+    from hypruse import a11y, flags, journal
+
+    before = a11y.session_switch()
+    if state == "status":
+        if before is None:
+            print("session accessibility switch: unreadable (no org.a11y.Bus on the session "
+                  "bus; install at-spi2-core and log in again)")
+            return 1
+        print(f"session accessibility switch: {_onoff(before)}")
+        print(f"HYPRUSE_LAUNCH_A11Y: {'on' if _flag_on('HYPRUSE_LAUNCH_A11Y') else 'off'} "
+              "in this environment")
+        return 0
+    if flags.safety_flag("HYPRUSE_READONLY"):
+        print("HYPRUSE_READONLY is set: refusing to change the session accessibility switch")
+        return 3  # the verbs' exit code for a refusal
+    if journal.dry_run():
+        print(f"DRY RUN, nothing was changed: would turn the session accessibility switch "
+              f"{state} (it is {_onoff(before)})")
+        return 0
+    want = state == "on"
+    try:
+        a11y.set_session_switch(want)
+    except a11y.A11yError as exc:
+        print(f"could not turn the session accessibility switch {state}: {exc}")
+        return 1
+    after = a11y.session_switch()
+    if after is not want:
+        print(f"asked for {state}, but the session accessibility switch reads {_onoff(after)}")
+        return 1
+    print(f"session accessibility switch: {state} (was {_onoff(before)})")
+    print(_A11Y_ON if want else _A11Y_OFF)
     return 0
 
 
@@ -408,10 +563,6 @@ def stop() -> int:
 
     stopped = 0
     _clear_pending_launches()
-    held = _release_remembered_hold()
-    if held:
-        print(f"released the {held} button a `pointer down` left held")
-        stopped += 1
     # a shell verb acting beside a live server never touches the server's
     # beacon, so it is only findable through the lock it holds while acting
     verb_pid = _running_verb_pid()
@@ -469,35 +620,6 @@ def _clear_pending_launches() -> None:
         cli_state.restore()
         trust.clear_pending_launches()
         cli_state.save()
-
-
-def _release_remembered_hold() -> str | None:
-    """A shell `pointer down` ends its process with the button still held,
-    so no process is left for SIGTERM to reach; the hold is remembered in
-    cli_state instead, and the emergency stop releases it from here."""
-    from hypruse import cli_state, session
-    from hypruse import input as hinput
-
-    # first: the state file is named by the instance signature, which a
-    # hotkey daemon or a bar module running `hypruse stop` usually lacks
-    with contextlib.suppress(Exception):
-        session.ensure_session_env()
-    held = (cli_state.load().get("flags") or {}).get("held_button")
-    if not isinstance(held, str) or not held:
-        return None
-    hinput.restore_held(held)
-    if hinput.held_button() is None:
-        return None  # not a button name: nothing to release
-    if not hinput.release_held():
-        print(f"could not release the {held} button a `pointer down` left held "
-              "(no Wayland connection); it is still on record")
-        return None
-    with contextlib.suppress(Exception):
-        cli_state.restore()
-        cli_state.set_flag("held_button", None)
-        cli_state.set_flag("held_at", None)  # where it was pressed goes with it
-        cli_state.save()
-    return held
 
 
 def _running_verb_pid() -> int | None:
@@ -584,7 +706,7 @@ def _skip(value: Any) -> bool:
 # The tools' boolean arguments (a test holds this to their signatures).
 # One holding anything but a boolean was recorded unvalidated and must not
 # print as the flag it looks like: "false" passed every guard as true.
-_FLAGS = frozenset({"allow_auth", "background", "double", "stop_on_change", "stable",
+_FLAGS = frozenset({"allow_auth", "background", "double", "triple", "stop_on_change", "stable",
                     "lossless", "actionable"})
 
 
@@ -1092,14 +1214,17 @@ server; for agents that run commands). Observation, works in read-only mode:
 Acting (refused with exit 3 under HYPRUSE_READONLY; all take --dry-run, which
 rehearses; all but launch and clipboard take --then none|desktop|ui|screenshot,
 which appends the effect; pointer, keyboard and click_ui take --allow-auth):
-  pointer move X Y | click [X Y] [--button B] [--double] [--hold-ms MS]
-          | down [X Y] [--button B] | up [X Y] [--button B]
-          | drag X Y TO_X TO_Y [--button B] [--duration-ms MS] [--steps N]
-          | scroll DY [DX] [--at X Y]
+  pointer move X Y | click [X Y] [--button B] [--double|--triple] [--mods M] [--hold-ms MS]
+          | drag X Y TO_X TO_Y [--button B] [--mods M] [--duration-ms MS] [--steps N]
+          | scroll DY [DX] [--at X Y] [--mods M]
+          (down and up hold a button across steps: in a sequence only)
   keyboard type TEXT|- [--window ADDR] | key COMBO [--window ADDR]
   click_ui NAME [--window ADDR] [--index I] [--button B] [--double]   or   click_ui --mark N
+           either one also takes --value N or --text TEXT|- to set the control instead
   hypr workspace WS | focus_window ADDR | move_window ADDR WS | close_window ADDR
-       | fullscreen [ADDR] | toggle_floating [ADDR]
+       | fullscreen [ADDR] | maximize [ADDR] | toggle_floating [ADDR] | toggle_pin [ADDR]
+       | place_window ADDR X Y | resize_window ADDR W H | center_window ADDR
+       | toggle_special [NAME]
   launch [--workspace WS] [--wait S] COMMAND...   (the app's own flags after --)
   use_bind COMBO
   sequence STEPS|@file|- [--no-stop-on-change]
@@ -1120,6 +1245,8 @@ For the owner:
   replay         re-issue a journal's actions through the same guards;
                  prints the plan and stops unless --execute is given
   skill          path | install [--agent NAME] [--copy] | uninstall
+  a11y [on|off]  the session-wide accessibility switch Chromium, Electron,
+                 Firefox and Qt 6 read; bare, it prints its state
   serve          the MCP stdio server, explicitly
   --version
 """

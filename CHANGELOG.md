@@ -22,7 +22,8 @@ All notable changes to this project are documented here. The format follows
   overrun its 30 s budget. Agents had been using unfiltered
   `wait_for title_change` steps as delays.
 - **Holding a button.** `pointer` takes `action='down'` and `'up'`
-  (optional x,y to move there first, `button` as for a click) and
+  (optional x,y to move there first; `down` takes `button` as a click
+  does, and `up` releases whichever button is held) and
   `hold_ms` on a click (press, wait, release; up to 10 s). `down` records
   the held button where the SIGTERM cleanup and `hypruse stop` find it,
   refuses a second hold, and `up` clears it; a move while a button is down
@@ -30,19 +31,62 @@ All notable changes to this project are documented here. The format follows
   confinement, the auth interlock, the session lock and the background
   policy: refused under `HYPRUSE_BACKGROUND=1`, judged by the point like a
   click in automatic mode), rehearse under dry run, and are journaled. An
-  `up` with no x,y of the button hypruse holds always ends the hold, since
+  `up` with no x,y always ends the hold, whichever button it holds, since
   refusing it would strand the button: the pointer guard checks it right
   before the release, and a refusal releases it back where the `down`
   pressed. An `up` elsewhere is guarded like a move.
-  The CLI has `pointer down [X Y] [--button B]`, `pointer up [X Y]
-  [--button B]` and `pointer click ... --hold-ms N`; a shell `down`
-  carries over to the next verb, and `hypruse stop` releases it. The MCP
-  server records its own `down` and `up` in that instance's CLI state when
-  the file exists (the button and where it was pressed, in one write, also
-  when the call fails after the button moved, and after the release on its
-  way out), so a shell verb run beside it sees the same hold. A
+  The CLI has `pointer click ... --hold-ms N`, and `down` and `up` as
+  `sequence` steps (see Removed). A
   `sequence` that stops before the step that releases a button it pressed
   releases it.
+
+### Changed
+- **A press while a button is held depends on the button.** While
+  `pointer down` holds a button, a press of the same button (a click, a
+  double or triple click, a drag, a `hold_ms` click, a second `down`) is
+  refused, and so are a drag, a `hold_ms` click and a second `down` with
+  any button. A plain click with another button (a right click while the
+  left one is held, as some games want) goes through and leaves the hold
+  as it was. The fork let any plain click through and counted it as the
+  end of the hold; 0.16 refused every press.
+- **Noctalia panels count as possible authentication prompts.** Noctalia
+  draws its polkit prompt on the same layer, `noctalia-panel`, as its
+  launcher, control center and plugin panels, so the fork read the prompt
+  as a launcher and typing into it was only noted. `noctalia-panel` and
+  `noctalia-attached-panel` are now kind `panel`, as in 0.16: every
+  launcher guard still holds, and while one is open, clicks under it and
+  typing with no `window=` need `allow_auth=true`. The widget editors,
+  which were the fork's `panel`, are now kind `editor`, still only noted.
+  Every other Noctalia layer keeps its kind.
+- **Screenshots come back as images unless the mode is `file`.** The fork
+  returned a file path unless `HYPRUSE_SCREENSHOT_MODE` was exactly
+  `image`. It now reads the variable as 0.16 does (trimmed, in any case),
+  so with no setting a screenshot is an inline image, capped at
+  `HYPRUSE_MAX_IMAGE_EDGE` (default 1568), and an explicit `scale` is kept
+  under that cap too. `HYPRUSE_SCREENSHOT_MODE=file` still gives a path.
+- **Drags are paced as in 0.16 by default.** A drag waits a moment after
+  the press and again before the release, and moves in steps of at most
+  10 px, which Firefox's HTML5 drag and drop needs. `duration_ms` and
+  `steps` still set the pace instead when given.
+- **`desktop` window flags are 0.16's.** A maximized window shows as
+  `maximized`, no longer as `fullscreen`. An inactive group tab shows as
+  `visible: false` (`not-drawn` in the shell) rather than `hidden`,
+  which is now only Hyprland's own flag of that name.
+
+### Removed
+- **The shell `pointer down` hold between verbs.** A shell `pointer down`
+  was meant to stay held until a later verb's `up`, kept in the CLI
+  state, with `hypruse stop` releasing it. It never did: the verb's own
+  exit released the button a millisecond after the press (Hyprland also
+  lets go of it when the process's virtual pointer goes away), while the
+  state file still said it was held, so later shell `down`s, drags and
+  `hold_ms` clicks were refused as already held, and `hypruse stop`
+  reported a release it had not made. In the shell, `pointer down` and
+  `up` now refuse with a usage error that points to `sequence`, where
+  they work as steps, and a shell `sequence` whose steps would end with a
+  button held is refused before its first step. `down` and `up` across
+  MCP calls are unchanged, and `hypruse stop` still releases a hold the
+  server has. The CLI state no longer carries a held button.
 
 ### Fixed
 - **The server instructions fit in what a client passes on.** Claude Code
@@ -51,7 +95,7 @@ All notable changes to this project are documented here. The format follows
   background-mode rules in every session (the pointer refused over other
   windows, stale captures of hidden ones, what `background=false` does),
   and with dry run on the DRY RUN note, which came last, was lost whole.
-  The text is now 3680 characters by default and at most 4054 in any
+  The text is now 3675 characters by default and at most 4087 in any
   variant, with every rule kept: what went is wording, the reasons behind
   a rule, and what a tool's own description already says. The dry-run note
   comes first, and 850 characters stay free for the note a proxy puts in
@@ -106,8 +150,11 @@ All notable changes to this project are documented here. The format follows
   prints false whenever no window rule sets it, as the setting being off.
   With `misc:focus_on_activate = true`, a background `click_ui` on a GTK 3
   entry ran GrabFocus, GTK presented its window, and Hyprland switched the
-  human's workspace and moved the cursor. The option is now read first and
-  a window rule can only turn the value on.
+  human's workspace and moved the cursor. The window's own value is still
+  read first, but only a true counts from it (a window rule turning it
+  on); a false counts only on a window hypruse turned it off on (tagged
+  `hypruse-agent`), and every other window is judged by
+  `misc:focus_on_activate`.
 - **Say how to get a tree from Chromium and Electron.** When `ui`,
   `click_ui` or `marks` find no tree, or no matching controls, in a window
   whose class looks like Chromium, Chrome, Helium, Brave, Electron or VS
@@ -155,9 +202,28 @@ All notable changes to this project are documented here. The format follows
 - **Drags that games see as drags.** A drag was 12 warps with the button
   held, so a game saw a press and a release with no motion between. Every
   step is now a warp plus real motion, the path ends exactly on the target,
-  and `pointer(action='drag')` takes `duration_ms` (0-5000, default 200)
-  and `steps` (1-100, default 12); the CLI takes `--duration-ms` and
-  `--steps`.
+  and `pointer(action='drag')` takes `duration_ms` (0-5000) and `steps`
+  (1-100), which set the pace instead of 0.16's default (see Changed); the
+  CLI takes `--duration-ms` and `--steps`.
+
+- **Queries with an argument reach Hyprland.** The socket transport
+  matched the whole request against its list of commands, arguments
+  included, so `getoption misc:focus_on_activate`, `getoption
+  input:special_fallthrough` and `getprop` were refused before they were
+  sent. The `focus_on_activate` and `special_fallthrough` reads always
+  failed, and the checks that use them failed closed: a background focus
+  of a GTK 3 field was refused whatever the setting, and a click on
+  another monitor while a scratchpad was up was refused even with
+  `special_fallthrough` on. The command is now matched on its first word.
+- **A launch command with its own rule block runs.** In automatic mode
+  every launch put a workspace rule in front of the command, so `[float]
+  foot` went out as two rule blocks with the token export between them,
+  which the shell cannot run, and the launch waited out its timeout. A
+  command with its own leading rule block now keeps it in front and runs
+  when it opens on the human's workspace with no `workspace`
+  (`background=false`, or background mode off); one placed on a
+  workspace, an agent workspace included, is refused before anything runs,
+  since Hyprland reads one block, and so is a block with no closing `]`.
 
 ### Security
 - **A key combo cannot name a different window.** In a background
@@ -333,8 +399,7 @@ All notable changes to this project are documented here. The format follows
   started. That includes `pointer up`, the drop of a drag the caller
   paces: refused at a point, the button is released back where the cursor
   was; with no point, ending hypruse's own hold, back where the `down`
-  pressed (the CLI keeps that point with the hold), since that hold must
-  not stay down. When moving back fails, the error says where the button
+  pressed, since that hold must not stay down. When moving back fails, the error says where the button
   is.
 - **Actions on "the active window" are pinned to the window checked.**
   `hypr toggle_floating` and `fullscreen` with no target acted on
@@ -345,10 +410,11 @@ All notable changes to this project are documented here. The format follows
   window and its key. Under `HYPRUSE_STRICT`, `use_bind` checks the seat
   again right before its dispatch.
 - **What the guards checked is what gets the input.** Foreground
-  `keyboard(window=...)` and `hypr fullscreen` with a target now confirm
-  the target holds the focus after the focus dispatch and send nothing
-  otherwise (a dialog or the human could take it in between); `pointer`
-  rounds its coordinates before the guards, which used to check a point
+  `keyboard(window=...)`, and `hypr fullscreen` or `maximize` with a
+  target where they act on the focused window (a hyprland.conf session),
+  now confirm the target holds the focus after the focus dispatch and
+  send nothing otherwise (a dialog or the human could take it in between);
+  `pointer` rounds its coordinates before the guards, which used to check a point
   0.4 px outside a dialog the cursor then landed inside; background
   key-by-key typing stops if the keyboard switches away from its first
   layout partway; and a window capture that finishes after the session
@@ -409,15 +475,13 @@ All notable changes to this project are documented here. The format follows
   for it whatever its level, and an on-demand one when it maps). It is a
   note, not a refusal, since most such layers are a shell's widgets.
   Noctalia 5.3's layers are recognized: its panels (`noctalia-panel`,
-  which on Hyprland takes the keyboard itself, with no click shield), the
-  click shield it uses elsewhere, its bar-attached panels, overview
-  launcher, window switcher, screenshot region and annotation overlay as
-  launchers; its widget editors, which take the keyboard on demand, as a
-  new `panel` kind, which is noted; its bar and dock, notifications and
-  OSD; and its screen and hot corners, desktop widgets, backdrop and idle
-  dimming as a new `decoration` kind. Its polkit prompt, and a plugin's
-  persistent panel, are `noctalia-panel` layers too, so both read as a
-  launcher (listed in the README's known gaps).
+  which on Hyprland takes the keyboard itself, with no click shield) and
+  its bar-attached panels as `panel` (see Changed), the click shield it
+  uses elsewhere, its overview launcher, window switcher, screenshot region
+  and annotation overlay as launchers; its widget editors, which take the
+  keyboard on demand, as a new `editor` kind, which is noted; its bar and
+  dock, notifications and OSD; and its screen and hot corners, desktop
+  widgets, backdrop and idle dimming as a new `decoration` kind.
 - **`HYPRUSE_STRICT` takes in only the seat changes an action made.**
   Every acting tool re-baselined the seat guard with whatever the seat was
   once it finished, so a popup that took the focus mid-action, or the
@@ -461,6 +525,60 @@ All notable changes to this project are documented here. The format follows
   layout with no monitor at that corner is refused rather than guessed.
 
 ### Merged from upstream
+- **Upstream 0.16.0 and 0.16.1**, listed below under their own versions:
+  keys to a focused XWayland or Wayland window through `sendshortcut`,
+  keys by keycode where Hyprland would find another key under the name,
+  background keys in batches with a confirmed count, Num Lock, Caps Lock
+  and the layout handed back after keys, the `wtype` refusal when a bind
+  waits on one of its keycodes or a button is held, `pointer` `mods` and
+  `triple`, the paced drag, `hypr` `maximize`, `toggle_pin`,
+  `toggle_special`, `place_window`, `resize_window` and
+  `center_window`, six more `wait_for` events, `click_ui` `value` and
+  `text`, `ui` paging, the new `desktop` window fields, `hypruse a11y
+  on/off`, `HYPRUSE_LAUNCH_A11Y`, the window properties a launch sets, the
+  refusals while a button is held, the layers of end-4's dots, dux-shell,
+  Caelestia and more of Omarchy's, and the `--out x.png` capture fix. Each
+  runs behind the fork's guards: window selectors, typed characters kept
+  out of results and the journal, the password-field decisions, the focus
+  check after focusing on every keyboard path, `HYPRUSE_STRICT` on the
+  foreground only, the ownership check in the accessibility tree, and a
+  stop when the layout changes between batches of keys. The window
+  properties go only on a window the launch proved its own or moved onto
+  an agent workspace, never on an already-running app's window left where
+  it opened. In automatic background mode `toggle_pin` refuses a window
+  the human is not in, since a pinned window shows on every workspace.
+- **Kept from the fork: the socket-only transport.** Requests go to
+  Hyprland's socket, with no fallback to the hyprctl binary, so typed keys
+  never sit in a child process's command line. From 0.16 come the
+  write-side shutdown after a request, the match on the command's first
+  word, the reply handling the batched key sender needs, and the refusal
+  of a NUL byte in an argument (exit 3, counted as a refusal in the
+  journal, refused by a dry run too). 0.16's `/--batch` refusal and its
+  notice-text sanitizing are not taken: they guard the binary route only.
+- **Kept from the fork: pointer guards at the moment of delivery.** 0.16's
+  hold tracking is the base (a hold is recorded once its press went out,
+  and an `up` with no point releases whatever is held), with the fork's
+  re-check right before a press, a release, a scroll and a drag's press
+  and drop, a refused release let go back where the press was, a move
+  while a button is held guarded like a drag, `hold_ms`, `duration_ms`
+  and `steps`, the middle-click paste rule (with `mods` too), the
+  `HYPRUSE_POINTER_NUDGE` switch and the strict-seat bookkeeping.
+- **Kept from the fork: no-target toggles pinned to the checked window.**
+  `fullscreen`, `maximize`, `toggle_floating` and `toggle_pin` with no
+  target act on the window the guards checked, by its address, where 0.16
+  acts on whatever has the focus when the dispatch lands.
+- **Kept from the fork: the server instructions.** The fork's text keeps
+  window selectors, the shared-seat paragraph, the small-target recipe
+  and that `use_bind` runs Lua binds. It gains 0.16's full list of the
+  actions refused under the background guarantee, a shortened long
+  `HYPRUSE_AGENT_WORKSPACES` list, the file-mode sentence only in file
+  mode, and that a refusal says why, and every variant still fits in 4096
+  characters with room for a proxy's note in front.
+- Also the fork's own: `use_bind` running Lua binds, the CLI state format,
+  the compact result rendering (0.16's is the same), the `then` check,
+  the safety switches that fail toward safety (`hypruse a11y` reads
+  `HYPRUSE_READONLY` the same way), and launch ownership by token, with
+  0.16's accessibility variables in the same export.
 - **Upstream 0.14.0 to 0.15.2**, listed below under their own versions:
   the accessibility walk read in batches and its 6000-element budget,
   `hypr` refusing an address that names no open window, Chromium's web
@@ -510,6 +628,482 @@ All notable changes to this project are documented here. The format follows
   dropped: Hyprland's `focuswindow` also raises the window and warps the
   cursor to its middle, so it would move the human's cursor, and it could
   refocus a window the human had already left during the wait.
+
+## [0.16.1] - 2026-11-30
+
+### Fixed
+
+- The PyPI source package shipped the tests but not `uv.lock` or the
+  Waybar script they read, so a package built from it failed four tests
+  (#14, reported by @isrky for the flake, which 0.15.3 already fixed).
+  Both files are in the source package now, and CI runs the tests from it.
+- Keys sent to a window in the background could arrive as other
+  characters on some keyboard layouts, and hypruse still reported
+  success. On French AZERTY, `5`, `[` and `]` arrived as `(`, `(` and
+  `)`. Hyprland finds a key by the name of its plain symbol and takes the
+  last key with that name, which here is the keypad's parenthesis key,
+  where Shift and AltGr change nothing. hypruse now sends such a key by
+  its keycode, which Hyprland uses as is. Belgian, Bépo, AFNOR and US
+  international had the same fault on a few symbols; US, German and the
+  other common layouts were not affected.
+- A click, drag or scroll with `mods` held each modifier on a made-up
+  keycode, and Hyprland and XWayland apps read those keycodes on your
+  keyboard layout, where they are Escape, 1, 2 and 3. Releasing Shift
+  after a drag and drop could cancel the drop, because Hyprland read it
+  as Escape, and an X11 app such as xterm could miss the modifier. Each
+  modifier now goes out on the keycode of the real left Shift, Ctrl, Alt
+  or Super key. Hyprland runs key binds on that key too, so when your
+  config binds the left key of a modifier in `mods` (a launcher on a tap
+  of SUPER_L, say), the click, drag or scroll is refused before anything
+  is pressed.
+- `keyboard` types the right characters into XWayland apps (Bambu Studio,
+  or a GTK app run with `GDK_BACKEND=x11`) on your screen. wtype uploads a
+  keymap where each new character takes the next keycode, and an XWayland
+  app reads those keycodes on the real layout, so "Hello World, 123!"
+  arrived as "12234536278490-=" and ctrl+a as ctrl+Escape, while the
+  result reported success. Keys for a focused XWayland window are now
+  mapped on the first keyboard layout and sent with sendshortcut, like the
+  background path. Text the layout cannot type, and any key but a bare
+  modifier tap while the keyboard is on another layout, is refused before
+  the window is focused (#16, thanks to @ultrakorne). Such a refusal
+  exits with code 3, as it does in the background. In the background it
+  no longer tells you to pass background=false for an XWayland window,
+  where that would refuse the same keys.
+- `keyboard` on the window you are in could run your Hyprland binds
+  instead of, or as well as, the keys it was asked for, and the reply
+  still said the keys were pressed. wtype uploads a keymap where the
+  first key takes keycode 9, the next 10 and so on, and Hyprland matches
+  its binds on your keyboard layout, where 9 is Escape. So `key F5` ran a
+  bind on Escape, `type ab` the binds on Escape and the 1 key, `key
+  ctrl+l` a CTRL+Escape bind, and `key ctrl+shift+t` a CTRL+SHIFT+Escape
+  bind, which the app then never saw if the bind took the key. A text
+  with 68 different characters reached the F10 key, and such a key also
+  ended a drag and drop in progress. Key combos, and text the first
+  keyboard layout can type, now go to a Wayland window on your screen
+  through sendshortcut, as they already did for an XWayland window and in
+  the background: Hyprland hands them to the app without matching any
+  bind, and moves no focus. Text with a character the layout lacks, a
+  key the layout lacks, and keys while the keyboard is on another layout
+  still go through wtype, which types them exactly.
+- What still goes through wtype (the text, key and layout cases above,
+  and keys while a launcher or lock screen holds the keyboard) is now
+  refused before anything is typed when a Hyprland bind in the submap you
+  are in waits on one of wtype's keycodes with the modifiers it holds.
+  The refusal names the keycode and the bind. It is also refused while a
+  `pointer down` holds a button, since Hyprland reads wtype's first key
+  as Escape and that ends the drag.
+- After `keyboard` typed into an XWayland app on your screen, the app
+  read Num Lock and Caps Lock as off while your keyboard and its lights
+  said on, until you pressed a modifier or moved the focus: the keypad
+  gave arrows, and with Caps Lock on your next letters came out in lower
+  case. Hyprland's sendshortcut clears the locked modifiers after each
+  key and, for the focused window, never sends the real ones back.
+  wtype's keyboard leaves the same cleared state, and Wayland apps got it
+  too. hypruse now hands the app the real Num Lock, Caps Lock and layout
+  after the keys, through a virtual keyboard that carries the seat's own
+  keymap, so the app gets no new keymap. The keys themselves are typed as
+  asked whatever the locks are. If that cannot be done, the reply says
+  so.
+- On a machine with more than one keyboard device, which is most laptops
+  (the power button and the extra buttons are keyboards too), that lock
+  state came from whichever keyboard Hyprland had made the seat's. Every
+  wtype run and every lock restore ends with Hyprland making the last
+  keyboard in its list the seat's, a button device that never sees Caps
+  Lock, so after a second keyboard call (or the first that went through
+  wtype) the app read Caps Lock as off again while its light said on.
+  A lock now counts as on when any keyboard holds it, as Hyprland counts
+  it when it focuses a window, and the layout comes from a keyboard that
+  is not on the first one, if any is.
+- On a `hyprland.conf` session (Hyprland 0.56), keys sent in the
+  background or to an XWayland window on your screen were refused while
+  Caps Lock was on, and the reply said Hyprland refused a key. Hyprland
+  0.56 looks a key name up with the keyboard's locks on, and then no key
+  is "a". Keys now go there by keycode, which Hyprland uses as is. Keys
+  for a Wayland window on your screen name that window there, since
+  Hyprland 0.56 refuses a sendshortcut with no window.
+- `hypr` `toggle_pin`, `maximize`, `fullscreen` and `toggle_floating`
+  with no target act on the focused window. When hypruse could not read
+  which window that was, it skipped the confinement and floating checks
+  and sent the action anyway. It now stops with the error and sends
+  nothing, in a dry run too.
+- `hypr` `toggle_special` given a `target` dropped it without a word and
+  toggled the focused monitor's scratchpad. It now refuses a target and
+  says to name the scratchpad with `workspace`. The `workspace` action
+  refuses a target the same way, and points to `focus_window`. In a
+  `sequence`, such a step is refused with the other step checks, before
+  step 0 runs.
+- `hypr` `place_window`, `center_window` and `resize_window` replied with
+  the position or size they asked for, never what Hyprland applied, and
+  Hyprland answers ok whatever it then does. They now read the window
+  back after the change and report where it is and how big. An app holds
+  its window to its own minimum and maximum size only when it answers the
+  new size, so a resize keeps reading for up to 0.3 seconds until the size
+  changes. When the window is not where or how big was asked, because the
+  app held it to its minimum or maximum size or Hyprland kept it on
+  screen, the reply says so. A resize keeps the window's middle, so the
+  reply shows its new top-left too.
+- `hypr` `fullscreen` and `maximize` with a `target` focused the window,
+  then sent the toggle as a second request. In automatic background mode,
+  maximizing a window on the agent's workspace pulled you there without a
+  warning, and a focus change between the two requests could maximize
+  your window instead. On a Lua config the toggle now names the window
+  and moves no focus. On a hyprlang config, where Hyprland can only
+  toggle the focused window, the focus and the toggle go in one request,
+  and automatic mode refuses a window you are not in, saying why.
+- When hypruse could not reach the accessibility bus over its own socket
+  and fell back to `busctl`, a negative `click_ui` value (`value=-5`) or
+  text that starts with `-` reached `busctl` as an option it did not
+  know. Nothing was set, and the reply said the app had refused the
+  value. Such values now reach the app.
+- A `sequence` step that waits for `config_reload` with a `match` was
+  refused only when its turn came, after the steps before it had already
+  acted. `config_reload` carries nothing to match, and the step is now
+  refused with the other step checks, before step 0 runs.
+- A dry run of `launch` with a NUL byte in the command, or of `hypr`
+  `workspace` with one in the name, showed a plan, while the real call is
+  refused. The dry run now refuses it too.
+- While a `pointer down` held a button, `use_bind`, `hypr`
+  `toggle_special` and a `launch` that opens its window on your screen
+  still ran, and the change under the cursor could drag what the button
+  held. They are now refused until the `up`. For `launch`, that covers a
+  workspace you can see in any spelling (a number, a name, `name:x`, a
+  scratchpad pulled up as `special:x`), a workspace hypruse cannot
+  settle before the launch (`+1`, `m+1`, `e+1`, `previous`, `empty`, or a
+  bare name no workspace has yet), and an app that already has a window
+  open, on any workspace, since the running app opens the new window on
+  your screen whatever workspace the launch names. An app that runs with
+  no window open (in a tray, say) is not seen. The running app is found
+  by the program the command names, so a command that reaches it through
+  an opener such as `xdg-open` or through a launcher script does not find
+  it. These calls join the ones 0.16.0 already refused during a hold: a
+  click, drag or second `down`, `click_ui` and `keyboard` with `window=`
+  in the foreground, and `hypr` `workspace`, `focus_window`, `fullscreen`
+  and `maximize`.
+- Under `HYPRUSE_STRICT`, moving your mouse during a `pointer down` hold
+  made the seat guard refuse the `up`, so the button stayed down until
+  the agent read the desktop again. An `up` with no point is no longer
+  checked by that guard. It does not record where you left the cursor
+  and focus as the agent's either, so the agent's next action is still
+  refused until it reads the desktop again. Since that `up` no longer
+  records the seat at all, the same goes for a drop that moves the focus
+  itself: the agent's next action asks for a fresh read of the desktop.
+- When the press of a `pointer down` failed, hypruse still recorded the
+  button as held and refused every later click and drag until an `up`.
+  The hold is now recorded only once the press went out.
+- A dry run of `pointer down` held nothing, so a rehearsed click after it
+  passed where the real one is refused, and a rehearsed `up` said it
+  would release a button that was never held. A dry `down` now rehearses
+  its hold until a dry `up`, and a dry `up` with nothing held says so.
+- With `HYPRUSE_LAUNCH_A11Y=1`, a `launch` command with its own rule block
+  (`[float] foot`) on your workspace became `export ...; [float] foot`.
+  Hyprland reads a rule block only at the start, so the shell got
+  `[float]` as a command and exited, and nothing opened. The block now
+  stays in front of the export. Such a command placed on a workspace,
+  which includes the agent's, never ran either, because Hyprland reads
+  one block and launch adds its own: it is now refused, saying why, and
+  so is a block with no closing `]`.
+- When no window appeared, `launch` answered "launched, but no new
+  window appeared", even when the shell could not run the command.
+  Hyprland does not report that, so the reply now says no window appeared
+  and that the command may not have run.
+- The CLI kept one state file for every Hyprland instance you run, and
+  the last verb to write it won. A verb against a nested Hyprland erased
+  the `marks` numbering, the `launched` confinement set and the
+  `HYPRUSE_STRICT` seat baseline of your session, so the strict seat
+  guard let the next verb through without a check. Each instance now has
+  its own file, `$XDG_RUNTIME_DIR/hypruse/cli-state-<instance>.json`.
+- In automatic background mode on a Lua config, `hypr` `fullscreen` or
+  `maximize` on a window you were not in, on a workspace on screen, took
+  your keyboard focus: Hyprland unfocuses your window when another window
+  there goes fullscreen or maximized, and the focus stayed gone after the
+  toggle back. The reply was only "maximize toggled". Such a window is now
+  refused, saying why, as on a hyprlang config. A window on a hidden
+  workspace, such as an agent workspace, still toggles in the background.
+- `launch` with `workspace="special"` said no new window appeared within
+  the wait (exit 4), though the window had opened on the scratchpad as
+  asked. Hyprland names that workspace `special:special`, and launch did
+  not know the two names for one workspace. It now knows a workspace by
+  every name hypruse accepts for it.
+- `ui` pages count elements before it leaves out those lying outside the
+  window, so a page said "showing elements 0 to 59" over 30 controls, and
+  a later page said there were no actionable elements right after the one
+  before said more follow. A page now says how many it left out for lying
+  outside the window (scrolled out of view, or never laid out), and an
+  empty page says more may still have controls when more follow.
+- A `hypruse sequence` whose steps ended with a `pointer down` still held
+  said all its steps ran, and the button was then released without a word
+  as the process exited, wherever the cursor was. Such a sequence is now
+  refused before any step runs (exit 2), saying to end it with an `up`
+  step.
+- `hypruse screenshot --out shot.png` wrote JPEG bytes under the `.png`
+  name, since a capture is JPEG unless `--lossless` is passed. A `.png`
+  name now captures PNG. A capture whose format is still not the one its
+  name says (a PNG too large for the budget comes back JPEG, and `marks`
+  is JPEG) stays where it is, with an error that says so, and a JPEG name
+  with `--lossless`, or a name of another image format, is refused before
+  anything is captured.
+- Docs: the README Limits now say that `click_ui` with `text` cannot fill
+  a text field on a web page in Chrome or Chromium (hypruse refuses, and
+  `click_ui` then `keyboard --window` fills it), and that a paste shortcut
+  sent in the background usually pastes nothing into a Wayland app, which
+  reads the clipboard only while it has keyboard focus.
+- Docs: the README said a window `launch` opens is left as Hyprland made
+  it with `background=false`, and the 0.16.0 entry below said every window
+  `launch` opens on an agent workspace gets `focus_on_activate` off. Both
+  were wrong: with `HYPRUSE_BACKGROUND=0` hypruse leaves the window alone
+  unless the call passes `background=true`, and otherwise it sets both
+  properties on an agent workspace, `background=false` or not. The 0.16.0
+  entry is corrected. The server instructions under
+  `HYPRUSE_BACKGROUND=1` now name every action it refuses (`maximize`,
+  `toggle_pin`, `toggle_special` and `toggle_floating` with no target were
+  missing), the Hermes provider's README and its `unsupported_action`
+  answers no longer say hypruse's pointer cannot hold modifiers or triple
+  click, and exit code 3 is described as any refusal, including an
+  argument hypruse will not send to Hyprland.
+
+## [0.16.0] - 2026-11-30
+
+### Added
+
+- `desktop` reports more of what Hyprland knows about each window: its
+  `monitor` by name and its `stable_id`, which no later window reuses the
+  way one can reuse an address, and, only where they apply, `pinned`,
+  `xwayland`, `tags`, `grouped` (every tab in its group) and
+  `visible: false` for a window Hyprland does not draw where it sits.
+  Every other field is unchanged, and `hypruse desktop` prints the new
+  ones too. Thanks to @Alelau18, whose fork showed `stableId` as the
+  identity that survives a reused address.
+- `pointer` can hold modifier keys through a click, drag or scroll
+  (`mods="ctrl"` or `"ctrl+shift"`, CLI `--mods`), click three times
+  (`triple=true`, `--triple`), and press a button in one call and release
+  it in a later one (`action="down"`, then `"up"`) for a long press or a
+  drag the agent paces itself. Hyprland matches its mouse and wheel binds
+  on the modifiers of every keyboard, hypruse's virtual one included, so a
+  combination the config binds to a compositor action that keeps the
+  event, such as SUPER with the left button on most configs, is refused
+  before anything moves. In the shell, `down` and `up` work only as
+  `sequence` steps, because a verb's process lets go of the button when
+  it exits. Thanks to @Alelau18, whose fork showed the down and up pair
+  and the motion after each warp.
+- `click_ui` can set a control instead of clicking it. `value=` moves a
+  slider or spin button to a number in the control's own units, and
+  `text=` replaces a text field's whole contents, through the
+  accessibility interface (AT-SPI Value and EditableText), in the window
+  you are in or any other, with no pointer and no focus change. The result
+  reads the control back and says when the app holds something else,
+  because a toolkit can answer a write with success and ignore it. A value
+  outside the control's range is refused, a password field needs
+  `allow_auth=true`, and the journal keeps a digest of the text, never the
+  text. The shell verb takes `--value N` and `--text TEXT|-`. Thanks to
+  @connorhet, whose fork showed `set_ui` writing values through AT-SPI and
+  reading them back.
+- A window `launch` opens on an agent workspace gets Hyprland's
+  `focus_on_activate` off and `render_unfocused` on, set on that window
+  alone, and the tag `hypruse-agent` (with `HYPRUSE_BACKGROUND=0`, only
+  when the call passes `background=true`). An app there that asks for focus,
+  such as Chromium focusing a field, no longer pulls you to the agent's
+  workspace, and focusing a GTK 3 field there is no longer refused. These
+  are the two settings the first public guide had to add by hand. Whether
+  `render_unfocused` keeps a hidden window's screenshot fresh depends on the
+  app and is not measured yet. Thanks to @connorhet, whose fork showed that
+  `getprop` answers false for a property nothing set, and that a property
+  set at runtime outlives a config reload.
+- `doctor` reports `misc:focus_on_activate` and how many windows on the
+  agent's workspaces hypruse has set, and whether each installed
+  Chromium-family browser's flags file has `--force-renderer-accessibility`.
+- `hypruse a11y on` and `hypruse a11y off` turn the session's accessibility
+  switch (`org.a11y.Status.IsEnabled`, the one a screen reader turns on) on
+  and off, and `hypruse a11y` prints it. Qt 6 apps and Firefox build an
+  accessibility tree as soon as it is on, without a restart. Chrome needs
+  `--force-renderer-accessibility` in its flags file and either this switch
+  or `ACCESSIBILITY_ENABLED=1` in its environment, then a restart. In a
+  test with Google Chrome, either one alone gave no tree, and both together
+  gave the full tree, page content included. The switch stays off unless
+  you turn it on, `off` undoes it, and read-only mode refuses it. When an
+  open browser window has no tree, `doctor` says whether it needs the
+  switch as well as the flag.
+- `HYPRUSE_LAUNCH_A11Y=1` starts the apps `launch` opens with
+  `ACCESSIBILITY_ENABLED=1`, `GNOME_ACCESSIBILITY=1` and
+  `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`. That is the environment half of
+  what those apps need, without touching the session switch; Chromium apps
+  still need `--force-renderer-accessibility` in their flags file. Off by
+  default. Thanks to @connorhet, whose fork showed `launch` starting
+  Chromium apps with `ACCESSIBILITY_ENABLED=1`, and to @Ahmad-A0, whose
+  codex-computer-use-hyprland turns the session switch on the way a screen
+  reader does.
+- `hypr` can show or hide a scratchpad (`toggle_special`, and the reply
+  says which it did), pin a window (`toggle_pin`), maximize one
+  (`maximize`, kept apart from fullscreen), and move, resize or center a
+  floating window (`place_window`, `resize_window`, `center_window`). They
+  work with both config managers and check the window before anything is
+  sent, so a dry run refuses what the real call would. Under
+  `HYPRUSE_BACKGROUND=1` the scratchpad, pin and maximize actions are
+  refused, because they change what the human sees.
+- `wait_for` has six more events: `scratchpad`, `fullscreen`,
+  `monitor_added`, `monitor_removed`, `keyboard_layout` and
+  `config_reload`. A filtered `scratchpad` wait answers at once when that
+  scratchpad is already up.
+
+### Changed
+
+- A drag's reply no longer says "drag ok", because hypruse cannot see
+  whether the app took the drop. It starts with `drag sent, not verified:`,
+  says what was pressed, moved and released, and asks the agent to check
+  the result with `then='screenshot'` or `'ui'`. Other pointer replies are
+  unchanged.
+- hypruse talks to Hyprland's request socket directly instead of starting
+  a `hyprctl` process for every query and command. On Hyprland 0.57.1 a
+  `clients` query took a median 0.63 ms this way, against 16.9 ms through
+  `hyprctl`. The `hyprctl` binary is still used when there is no socket to
+  find.
+- Keys sent to a window in the background (`keyboard` with `window=`, and
+  `sequence` keyboard steps) go to Hyprland as one request per 64 keys
+  instead of one `hyprctl` process per key. Over the socket, typed
+  characters no longer appear on a process command line, where any local
+  user could read them. If Hyprland stops confirming keys partway, the
+  error says how many arrived and how many more may have. Thanks to
+  @Alelau18, whose fork showed hypruse's requests written straight to the
+  socket, and to computer-use-linux, whose background typing sends 64 keys
+  per request and counts the confirmed ones.
+- Each tool result now reaches the client once, as compact text. The MCP
+  SDK (mcp 1 and 2 alike) sent a dict as JSON indented by two spaces plus a
+  `structuredContent` copy, a list as one text block per item plus a copy,
+  and an image-mode screenshot's base64 twice. On the owner's desktop,
+  `desktop` went from 5,194 characters to 1,843, and `binds` from 126
+  blocks and a copy (26,034 characters) to one block of 12,290. The JSON is
+  the same apart from spacing, but `ui` and `binds` now arrive as one JSON
+  array instead of one object per block, and no tool declares an output
+  schema any more. Den's desktop filter and Thursday's parser both read the
+  new form. Thanks to @Alelau18, whose fork showed results sent once and
+  compact.
+- Two refusals gave advice the agent could not follow well. A click
+  blocked by a scratchpad said to hide it, which nothing in hypruse could
+  do; it now names the `toggle_special` call that does. A screenshot of a
+  floating window that sits off every monitor suggested tiling it, which
+  also rearranges the windows it tiles among; it now suggests
+  `center_window`.
+- Screenshots, `zoom` and `marks` now reach an MCP client as inline images
+  by default. File paths were the default because some clients, Claude
+  Code among them, used to pass an inline image to the model as base64
+  text it could not read. Claude Code, Claude Desktop and Codex now show
+  the image itself, so the agent no longer spends a tool call reading a
+  file after every capture. Captures also follow the inline limits by
+  default: at most 1568 pixels on the long edge
+  (`HYPRUSE_MAX_IMAGE_EDGE`). If your client shows the agent no image,
+  set `HYPRUSE_SCREENSHOT_MODE=file` to get file paths back. The shell
+  verbs still print file paths, and the server instructions mention files
+  only in file mode.
+
+### Fixed
+
+- `pointer` drags did not drop in Firefox's HTML5 drag and drop, and the
+  reply still said "drag ok". All 8 of hypruse's tool failures in
+  hyprmasq's benchmark came from this. A drag pressed, moved 12 times 15 ms
+  apart and released straight after its last move, which left Firefox
+  almost no time to start the drag or the drop target to accept it, and
+  Hyprland cancels a drop no target has accepted. A drag now holds 50 ms
+  after the press, moves in steps of at most 10 px at least 10 ms apart for
+  at least 200 ms (a longer drag takes longer steps, up to 100 of them),
+  and holds 50 ms at the drop point before it releases. Thanks to @nyrda,
+  whose hyprmasq benchmark found the failure and whose input tool showed
+  the pacing.
+- `desktop` showed a maximized window as `fullscreen: true`, and `hypr
+  fullscreen` toggles real fullscreen, so an agent undoing what it read
+  made the window fullscreen. A maximized window now reads
+  `maximized: true`.
+- `ui` stopped at 60 elements without saying so, and a control further
+  down a large window looked absent. A full page now ends with a note that
+  gives the `offset` for the next 60, and `ui(offset=N)` (`hypruse ui
+  --offset N`) reads them.
+- After each cursor warp the pointer now moves one pixel out and back.
+  Hyprland sends relative motion only when a pointer device moves, never
+  for a warp, and Alelau18's fork reports that without it hover did
+  nothing in XWayland, Wine and GameMaker games.
+- With Hyprland's `misc:focus_on_activate` on (Omarchy turns it on),
+  focusing a GTK 3 field in the background was not refused, so the app
+  could pull you to the agent's workspace. Hyprland reports a window's
+  `focus_on_activate` as false whenever nothing set it on that window, and
+  hypruse read that false as off.
+- A `sequence` step with an unknown `op`, or with a missing or misspelled
+  `action` or `event`, failed only when its turn came, after the steps
+  before it had already clicked or typed. Every step is now checked before
+  step 0 runs, and the call is refused with the step's number and the
+  values that step accepts. A step's own `then` is still ignored, as
+  before. Thanks to @Alelau18, whose fork showed every sequence step
+  checked before the first one runs.
+- The shell verbs reported hypruse's refusal to pass `/--batch` inside a
+  `hyprctl` argument (a `launch` command, a workspace name, a bind's
+  argument) as an error, exit 1, which reads as "fix the call and try
+  again". It is now a refusal: exit 3 with `hypruse: refused:`, and the
+  journal records it as refused. A NUL byte in such an argument is refused
+  the same way. Such a refusal also no longer makes hypruse probe the
+  config manager again, since nothing reached the compositor.
+- The README's advice for Omarchy, adding `--force-renderer-accessibility`
+  to the browser's flags file, did nothing on its own on a session whose
+  accessibility switch is off, which is the default. It now says both are
+  needed: the flag, and `hypruse a11y on` or `ACCESSIBILITY_ENABLED=1` in
+  the app's environment. This likely explains #13, where Chromium and Brave
+  started with the flag still had no tree.
+
+## [0.15.3] - 2026-11-29
+
+### Fixed
+
+- On mcp 2, a refusal reached the agent as the bare text "Error executing
+  tool <name>": the SDK hands the model the message of its own `ToolError`
+  only, and hypruse raised its own errors. Every tool error now reaches the
+  agent with its reason, as it always did on mcp 1. A crash also keeps its
+  message, and its traceback goes to the server log.
+- With `HYPRUSE_MARK=1`, the class of a window the agent launched went into
+  `hyprctl notify` as given. Every released `hyprctl` through 0.57.2 runs a
+  request as a `;`-separated batch when `/--batch` appears anywhere in it,
+  so an app that named its own window class that way could run a
+  compositor command. Notification text now reaches `hyprctl` without `;`,
+  `/` or line breaks.
+- An agent could hide a compositor command in a key name sent to a window
+  in the background (`keyboard` with `window=`, or a `sequence` step): the
+  key went into `hyprctl dispatch sendshortcut`, and released hyprctl ran
+  the text after `/--batch;` as a separate command. Key names must now be
+  XKB keysym names, and hypruse refuses to pass `/--batch` inside any
+  `hyprctl` argument, in a dry run too.
+- On Hyprland 0.57 with a Lua config, `binds` listed every bind as runnable
+  and `use_bind` failed with a confusing message. Hyprland 0.57 reports a
+  Lua bind as `HL.Dispatcher(<name>)` or `function: 0x...` instead of 0.56's
+  `__lua`; both now read as action `lua`, and `use_bind` refuses them with
+  the reason, as it did on 0.56.
+- The server instructions were 4,471 characters, and Claude Code cuts them
+  at 4,096, so the background-mode rules never reached the agent. They are
+  rewritten to under 3,000 characters in every mode, keep every safety rule, and
+  open with what hypruse does, which is what tool search matches on.
+- A misspelled `then` (say `then="Desktop"`) was rejected only after the
+  click or keypress had been delivered, so the agent saw an error for an
+  action that happened. It is now refused first.
+- The layer guards knew Omarchy and the classic launchers only. On end-4's
+  dots, dux-shell (formerly DankMaterialShell), Caelestia and Noctalia,
+  keys aimed at a window landed in an open launcher and hypruse reported
+  success, and Noctalia's polkit prompt, drawn on its generic panel layer,
+  was invisible to the auth guard. Their launchers, menus, password modals
+  and panels are now recognised, each checked in the shell's source; a
+  Noctalia panel counts as a possible authentication prompt. Layers a shell
+  keeps mapped all the time, such as Caelestia's drawers, never block typing.
+- Docs: the `claude mcp add` example with `-e` put the flag where Claude
+  Code reads the server name as a second variable; Omarchy's Chrome reads
+  `chrome-flags.conf`; a per-window `focus_on_activate` rule is detected;
+  Hyprland #6749 was fixed in 2024; Cua supports Hyprland 0.57 since
+  2026-11-18; Hyprland 0.57 accepts only a Lua config. The Nix flake now
+  ships `uv.lock`, which a test reads.
+
+### Changed
+
+- `then`, and each tool's `action` or `event`, are enums in the tool
+  schemas, so a client rejects a value hypruse does not accept before the
+  call is made.
+- `desktop` now gives a kind (`launcher`, `bar`, `notifications`, `auth`,
+  `osk`) to about 70 layer namespaces of end-4's dots, dux-shell, Caelestia,
+  Noctalia and Omarchy that it reported as `unknown`, and `panel` is a new
+  kind (Noctalia's panels, which can hold its polkit prompt). A `sequence`
+  now stops when a step opens or closes one of these surfaces, as it
+  already did for rofi or Omarchy's menu.
 
 ## [0.15.2] - 2026-11-24
 

@@ -168,11 +168,39 @@ def test_keyboard_hypr_click_ui_launch_wait_for_mappings():
     assert kwargs_of("launch", "kitty", "--wait", "3") == {"command": "kitty", "wait_s": 3.0}
 
 
+def test_hypr_scratchpad_pin_and_geometry_verbs_map_to_the_tool():
+    assert kwargs_of("hypr", "place_window", "0xabc", "100", "-20") == {
+        "action": "place_window", "target": "0xabc", "x": 100, "y": -20,
+    }
+    assert kwargs_of("hypr", "resize_window", "0xabc", "900", "600") == {
+        "action": "resize_window", "target": "0xabc", "width": 900, "height": 600,
+    }
+    assert kwargs_of("hypr", "center_window", "0xabc") == {
+        "action": "center_window", "target": "0xabc",
+    }
+    assert kwargs_of("hypr", "maximize") == {"action": "maximize"}
+    assert kwargs_of("hypr", "toggle_pin", "0xabc") == {"action": "toggle_pin", "target": "0xabc"}
+    assert kwargs_of("hypr", "toggle_special") == {"action": "toggle_special"}
+    assert kwargs_of("hypr", "toggle_special", "term") == {
+        "action": "toggle_special", "workspace": "term",
+    }
+
+
+HYPR_ARGV = {"workspace": ["3"], "focus_window": ["0xa"], "move_window": ["0xa", "3"],
+             "close_window": ["0xa"], "place_window": ["0xa", "1", "2"],
+             "resize_window": ["0xa", "3", "4"], "center_window": ["0xa"]}
+
+
+@pytest.mark.parametrize("action", verbs.HYPR_ACTIONS)
+def test_every_hypr_action_has_a_cli_action(action):
+    assert kwargs_of("hypr", action, *HYPR_ARGV.get(action, []))["action"] == action
+
+
 def test_shell_side_options_are_split_from_tool_arguments():
-    verb, ns = parse("zoom", "1", "2", "--size", "300x200", "--out", "/tmp/z.png", "--json")
+    verb, ns = parse("zoom", "1", "2", "--size", "300x200", "--out", "/tmp/z.jpg", "--json")
     kw, opts = verbs.normalize(verb, ns)
     assert kw == {"x": 1.0, "y": 2.0, "size": "300x200"}
-    assert opts == {"json_out": True, "out_path": "/tmp/z.png", "dry_run": False}
+    assert opts == {"json_out": True, "out_path": "/tmp/z.jpg", "dry_run": False}
     verb, ns = parse("hypr", "workspace", "3", "--dry-run")
     kw, opts = verbs.normalize(verb, ns)
     assert kw == {"action": "workspace", "workspace": "3"} and opts["dry_run"] is True
@@ -288,6 +316,17 @@ def test_a_trust_refusal_is_exit_three_with_the_guards_reason(stub, capsys):
     )
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [["hypr", "workspace", "notes\x00x"], ["launch", "foot\x00; true"]],
+    ids=["hypr", "launch"],
+)
+def test_an_argument_hyprland_would_misread_is_exit_three(argv, capsys):
+    # through the real tools, which refuse before hyprctl is asked anything
+    assert verbs.main(argv) == verbs.EXIT_REFUSED
+    assert capsys.readouterr().err.startswith("hypruse: refused: ")
+
+
 def test_errors_are_one_line_on_stderr(stub, capsys):
     stub("hypr", ValueError("unknown action 'x'"))
     assert verbs.main(["hypr", "workspace", "3"]) == verbs.EXIT_ERROR
@@ -301,7 +340,10 @@ def test_no_result_is_exit_four():
     assert verbs.exit_for("wait_for", "timeout: no matching window_open event within 5s") == 4
     assert verbs.exit_for("wait_for", "event socket unavailable: gone") == 1
     assert verbs.exit_for("wait_for", {"event": "openwindow"}) == 0
-    assert verbs.exit_for("launch", "launched, but no new window appeared within 8s, ...") == 4
+    assert verbs.exit_for("launch", "no new window appeared within 8s, and Hyprland ...") == 4
+    # the launch timeout is its whole reply, so the phrase anywhere else (a
+    # command's own text) is not one
+    assert verbs.exit_for("launch", "ran echo 'no new window appeared within 1s'") == 0
     assert verbs.exit_for("launch", {"address": "0x1"}) == 0
     assert verbs.exit_for("ui", "kitty exposes no accessibility tree; use screenshot") == 4
     assert verbs.exit_for("ui", [{"role": "push button"}]) == 0
@@ -441,6 +483,70 @@ def test_a_capture_prints_its_path_and_metadata_and_honors_out(monkeypatch, tmp_
     captured = capsys.readouterr()
     assert captured.out.splitlines()[0] == str(shot) and shot.exists()
     assert captured.err.startswith("hypruse: error: cannot move the capture")
+
+
+@pytest.fixture
+def capture(monkeypatch, tmp_path):
+    """screenshot and marks stand-ins that write a fresh capture each call,
+    PNG when asked for lossless (unless st["png_fits"] is False, as when a
+    PNG blows the byte budget) and JPEG otherwise."""
+    st = {"calls": [], "png_fits": True}
+
+    def make(tool):
+        def fake(**kw):
+            st["calls"].append((tool, kw))
+            fmt = "png" if kw.get("lossless") and st["png_fits"] else "jpeg"
+            shot = tmp_path / f"shot-1.{'png' if fmt == 'png' else 'jpg'}"
+            shot.write_bytes(fmt.encode())
+            st["shot"] = shot
+            meta = {"geometry": [0, 0, 64, 48], "scale": 1.0, "image": [64, 48],
+                    "format": fmt, "path": str(shot)}
+            head = f"screenshot saved, read this file to view the screen: {shot}"
+            return [TextContent(type="text", text=head),
+                    TextContent(type="text", text=json.dumps(meta))]
+        monkeypatch.setattr(srv, tool, fake)
+
+    make("screenshot")
+    make("zoom")
+    make("marks")
+    return st
+
+
+def test_out_with_a_png_name_captures_png(capture, tmp_path, capsys):
+    dest = tmp_path / "x.png"
+    assert verbs.main(["screenshot", "--out", str(dest)]) == 0
+    assert capture["calls"] == [("screenshot", {"lossless": True})]
+    assert dest.read_bytes() == b"png"
+    assert json.loads(capsys.readouterr().out.splitlines()[1])["format"] == "png"
+    assert verbs.main(["zoom", "5", "6", "--out", str(tmp_path / "z.PNG")]) == 0
+    assert capture["calls"][-1] == ("zoom", {"x": 5.0, "y": 6.0, "lossless": True})
+
+
+def test_out_never_puts_one_format_under_another_formats_name(capture, tmp_path, capsys):
+    # a PNG over the byte budget comes back JPEG: it is not moved to x.png
+    capture["png_fits"] = False
+    dest = tmp_path / "x.png"
+    assert verbs.main(["screenshot", "--out", str(dest)]) == verbs.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert not dest.exists() and capture["shot"].exists()
+    assert captured.out.splitlines()[0].endswith(str(capture["shot"]))
+    assert "the capture is JPEG" in captured.err and "x.png" in captured.err
+    # marks has no lossless: its JPEG is not moved to a .png name either
+    assert verbs.main(["marks", "--out", str(dest)]) == verbs.EXIT_ERROR
+    assert not dest.exists() and "the capture is JPEG" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("argv", "name", "error"), [
+    (["screenshot", "--lossless"], "x.jpg", "--lossless captures PNG"),
+    (["zoom", "1", "2", "--lossless"], "x.JPEG", "--lossless captures PNG"),
+    (["screenshot"], "x.webp", "PNG or JPEG"),
+])
+def test_out_names_a_format_the_capture_cannot_have(capture, tmp_path, capsys, argv, name,
+                                                     error):
+    dest = tmp_path / name
+    assert verbs.main([*argv, "--out", str(dest)]) == verbs.EXIT_USAGE
+    assert error in capsys.readouterr().err
+    assert capture["calls"] == [] and not dest.exists()
 
 
 def test_then_observations_render_in_their_own_shape(stub, capsys):
@@ -752,7 +858,7 @@ def test_desktop_lines_carry_the_compact_flags():
     }
     out = verbs._render_desktop(snap)
     assert "scale 1.0 ws 1 dpms off" in out
-    assert out.splitlines()[1].endswith("10x10 xwayland pinned")
+    assert out.splitlines()[1].endswith("10x10 pinned xwayland")
 
 
 def test_a_credential_on_the_command_line_is_warned_about(monkeypatch, capsys):
@@ -782,3 +888,36 @@ def test_a_character_key_or_clipboard_text_on_the_command_line_is_warned_about(c
     assert "character key on the command line" in capsys.readouterr().err
     kwargs_of("keyboard", "key", "ctrl+s", "--allow-auth")
     assert capsys.readouterr().err == ""
+
+
+def test_desktop_renders_the_window_facts_it_gained(stub, capsys):
+    win = {"address": "0x3", "workspace": 7, "class": "mpv", "title": "a",
+           "at": [0, 0], "size": [10, 10], "floating": False, "pid": 3,
+           "monitor": "eDP-1", "stable_id": "18000002", "maximized": True,
+           "pinned": True, "xwayland": True, "visible": False,
+           "grouped": ["0x3", "0x4"], "tags": ["work"]}
+    stub("desktop", {**SNAP, "windows": [win], "layers": []})
+    assert verbs.main(["desktop"]) == 0
+    assert ('win 0x3 ws 7 mpv "a" at 0,0 10x10 maximized pinned xwayland not-drawn '
+            "group 0x3,0x4 tags work on eDP-1 id 18000002\n") in capsys.readouterr().out
+
+
+def test_click_ui_sets_a_value_or_text_from_the_shell(monkeypatch):
+    assert kwargs_of("click_ui", "Volume", "--value", "40") == {"name": "Volume", "value": 40.0}
+    assert kwargs_of("click_ui", "--mark", "2", "--value", "-5") == {"mark": 2, "value": -5.0}
+    assert kwargs_of("click-ui", "City", "--text", "Berlin") == {"name": "City", "text": "Berlin"}
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("secret\n"))
+    assert kwargs_of("click_ui", "Password", "--text", "-") == {"name": "Password",
+                                                                 "text": "secret"}
+
+
+def test_value_and_text_together_are_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as e:
+        verbs.main(["click_ui", "Volume", "--value", "1", "--text", "x"])
+    assert e.value.code == verbs.EXIT_USAGE
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_a_set_is_a_delivered_action():
+    assert verbs.exit_for("click_ui", "set slider 'Volume' to 40 through its ...") == 0
+    assert verbs.exit_for("click_ui", "replaced the text of text 'City' with 6 ...") == 0

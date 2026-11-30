@@ -72,8 +72,8 @@ The CLI adds three things the server does not need. `cli_state.py` carries
 across processes what a long-lived server keeps in memory: the `marks`
 numbering, the `launched` confinement set, and the strict-mode seat
 baseline (without which `guard_seat` is a no-op in every fresh process,
-the one case that fails open). It is keyed by compositor instance, since
-window addresses are heap pointers, and every consumer degrades to
+the one case that fails open). It is one file per compositor instance,
+since window addresses are heap pointers, and every consumer degrades to
 "nothing remembered". A verb that acts takes a cross-process lock and
 always arms the SIGTERM cleanup (`safety.arm()`), even when a live server
 already holds the beacon, because `pkill -f hypruse` matches the verb too
@@ -155,12 +155,25 @@ batches only a request that starts with `[[BATCH]]`, which only
 `batch_query` builds. And each request was a child process whose argv,
 typed characters for background keys included, any local user can read
 from /proc. `hyprctl -j instances` is still the binary: it is answered
-client-side, from the runtime directory.
+client-side, from the runtime directory. There is no fallback to the binary
+when the socket refuses a connection; the call fails instead. The command
+word is matched on the request's first word only, so a query with
+arguments (`getoption misc:focus_on_activate`, `getprop`) goes out as the
+binary would send it. After the request, the write side of the socket is
+shut, which Hyprland 0.56 and older need to answer a request of exactly
+1023 bytes. A NUL byte in an argument is refused before anything is sent
+(`hyprctl.RequestRefused`, a `HyprctlError`): exit 3 in the shell, a
+refusal in the journal, and a dry run refuses it too
+(`hyprctl.refuse_argument`).
 
 `hyprctl.send_shortcut` also holds its three fields to the grammar
-hypruse produces (Hyprland modifier names, one keysym name, a `0x`
-address), since its third field is a window selector: text after a comma
-in a key would name the window the key goes to.
+hypruse produces (Hyprland modifier names, one keysym name or a `code:N`
+keycode, a `0x` address), since its third field is a window selector:
+text after a comma in a key would name the window the key goes to. Only
+hypruse writes `code:N` (a caller's combo cannot contain `:`), and only
+the Lua path that sends to the keyboard focus leaves the address out. The
+batched sender, `hyprctl.send_shortcuts`, holds every chord to the same
+grammar.
 
 ## Why input works the way it does
 
@@ -179,23 +192,44 @@ in a key would name the window the key goes to.
 - **Buttons/axis** via a virtual pointer created over the raw wire
   (`wire.py` is ~250 lines: registry scan, bind, button/axis/frame, sync
   barrier, wl_display.error surfacing). No daemon, no uinput, no root.
-- **Keyboard** via `wtype`: it uploads its own XKB keymap through
-  `zwp_virtual_keyboard_v1`, which is why unicode and non-US layouts work.
-  We shell out instead of reimplementing keymap upload; that wheel is
-  round already.
+- **Keyboard** via Hyprland's `sendshortcut`: keys mapped on the first
+  layout with `keymap.py` and sent, with no window named, to the keyboard
+  focus. Hyprland's Actions::pass hands them to the surface past the bind
+  manager. On a hyprland.conf session the focused window is named instead
+  and each key goes by keycode: Hyprland 0.56 refuses a sendshortcut with
+  no window there, and looks a key name up with the keyboard's locks on,
+  so with Caps Lock on a letter is not found. What the layout lacks goes
+  through `wtype`, which uploads its
+  own XKB keymap through `zwp_virtual_keyboard_v1`, which is why unicode
+  works; but its keycodes (9 and up) reach Hyprland's bind matcher read on
+  the global keymap, so `input.check_wtype_binds` refuses wtype keys a bind
+  waits on. XWayland apps ignore wtype's keymap, so a focused XWayland
+  window gets only sendshortcut, with the background path's layout limits.
+  A lock screen or launcher holding the keyboard still gets wtype's keys.
+  Actions::pass ends each key with modifiers 0, 0, 0, 0, so after keys on
+  the human's screen `input.restore_locks` sends the real Num Lock, Caps
+  Lock and layout through a virtual keyboard carrying the seat's keymap.
 
 A click's press and release happen inside one tool call. A drag holds a
-button across ~200 ms of cursor moves, a `hold_ms` click for up to 10 s,
-and `pointer down` until a later `pointer up`, so each records the held
-button before pressing it and the SIGTERM path (what the kill switch sends)
-runs a registered cleanup that releases it first. Only one button is held
-at a time (a second `down` is refused), so that cleanup never has one it
-does not know about. A shell `pointer down` ends its process with the
-button still down: the hold goes into `cli_state`, the next verb adopts it
-(its own SIGTERM cleanup releases it, its `up` clears it), and `hypruse
-stop` releases it when no verb is left to signal. A `sequence` that stops
-before the step that would release a button it pressed releases it itself. Either way the process can die mid-run without stranding a
-button, which is what makes both `hypruse stop` (graceful: signals the
+button across its paced moves, a `hold_ms` click for up to 10 s, and
+`pointer down` until a later `pointer up`, so the SIGTERM path (what the
+kill switch sends) runs a registered cleanup that releases the held
+button, and any modifier held through a click, first. A `down` records its
+hold once the press went out, and a release that fails keeps the record,
+so the cleanup still tries it. Only one button is held at a time: while
+one is, a drag, a `hold_ms` click, a second `down` and any press of the
+same button are refused, and only a plain click (single, double or
+triple) of another button goes through, leaving the hold as it was; that
+click's press and release stay inside its call, so the cleanup never has
+a button it does not know about. A shell verb cannot hold a button between
+processes: its own exit releases it, and so does Hyprland when the
+process's virtual pointer goes away. So in the shell `pointer down` and
+`up` work only as `sequence` steps, and a shell sequence whose steps would
+end with a button held is refused before its first step. A `sequence`
+that stops before the step that would release a button it pressed
+releases it itself; an MCP `sequence` that completes on a hold its steps
+deliberately end with leaves it held. Either way the process can die
+mid-run without stranding a button, which is what makes both `hypruse stop` (graceful: signals the
 beacon pid, releases the button, clears the beacon) and the blunter
 `pkill -f hypruse` safe panic actions at any moment.
 
@@ -271,10 +305,14 @@ ask the human.
   keyboard focus to the target, sends the key and restores focus inside
   one event-loop step, so the human's own keys cannot interleave, but it
   delivers to the focused window when both windows are XWayland, which is
-  why an XWayland target is refused. It also finds the keycode on the
-  layout in use but sends it with layout group 0, so the keys are mapped
-  on the first layout and refused while the keyboard is on another
-  (`hyprctl.layout_group()`).
+  why an XWayland target is refused in the background. It also finds the
+  keycode on the layout in use but sends it with layout group 0, so the
+  keys are mapped on the first layout and refused while the keyboard is on
+  another (`hyprctl.layout_group()`). A key name finds the LAST key whose plain
+  symbol has that name, so a chord names its key only when that lookup
+  lands on the same key, and otherwise sends the keycode as `code:N`. On
+  AZERTY the keypad's parenthesis key also has the plain symbol
+  `parenleft`, so the 5 key goes by its keycode.
 - `pointer` moves the real cursor and is never background.
   `_pointer_policy` asks `trust.other_window_at` where the input lands,
   with `check_click_point`'s hit-test order, and refuses it when that is a
@@ -284,16 +322,21 @@ ask the human.
   first workspace in the range with room, none of the human's windows, and
   not on screen (Hyprland drops a silent rule for the workspace a window
   maps on), and launches silently there. `_launched_window` makes the
-  openwindow wait take only a window on that workspace or of the launched
+  openwindow wait take only a window on that workspace, one whose process
+  carries the launch's `HYPRUSE_LAUNCH` token, or one of the launched
   program's class, so a window the human opens meanwhile is never moved
-  or owned. The seat baseline is refreshed only when the launch moved the
+  or owned. A window the launch proved its own, or moved onto an agent
+  workspace, gets `focus_on_activate` off, `render_unfocused` on and the
+  `hypruse-agent` tag; an already-running app's window that is left where
+  it opened gets none of them, since it may be the human's. The seat baseline is refreshed only when the launch moved the
   seat, so a change the human made since the last action is still theirs
   for `guard_seat` to see.
 - Under the guarantee, `trust._confine_scope()` is `("agent", explicit)`:
   a window must be on an agent workspace and inside `HYPRUSE_CONFINE`
   when that is set too, so an explicit scope narrows the guarantee and
-  never widens it. `hypr` refuses workspace, focus_window and fullscreen,
-  and `use_bind` is refused through `guard_use_bind`.
+  never widens it. `hypr` refuses workspace, focus_window, fullscreen,
+  maximize, toggle_pin, toggle_special and a toggle_floating with no
+  target, and `use_bind` is refused through `guard_use_bind`.
 
 Hidden windows' pixels can be stale (many apps stop drawing while hidden),
 so the accessibility tree is the source of truth in the background and
@@ -374,7 +417,8 @@ to execute; a rehearsal whose refusals differ from the real run would be
 worth nothing, so the guards stay exactly where they are. Underneath,
 `journal.refuse_if_dry` raises at the effect boundary itself (`input`'s
 eight delivery functions, `hyprctl.dispatch`, `clipboard.write`, and the
-accessibility effects `a11y.do_action`, `grab_focus` and `insert_text`), so a path
+accessibility effects `a11y.do_action`, `grab_focus`, `insert_text`, `set_value` and
+`set_text`), so a path
 nobody thought of fails loudly with nothing delivered instead of quietly
 acting during what the caller was told was a simulation.
 

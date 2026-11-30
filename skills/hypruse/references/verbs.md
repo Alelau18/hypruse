@@ -11,7 +11,7 @@ Bare `hypruse` (or `hypruse serve`) runs the MCP stdio server instead.
 - [Conventions](#conventions): output, `--json`, errors, exit codes, captures, stdin, shared flags, bounds
 - Observation (work in read-only mode): [desktop](#desktop), [screenshot](#screenshot), [zoom](#zoom), [ui](#ui), [marks](#marks), [binds](#binds), [wait_for](#wait_for)
 - Acting (exit 3 under HYPRUSE_READONLY): [pointer](#pointer), [keyboard](#keyboard), [click_ui](#click_ui), [hypr](#hypr), [launch](#launch), [use_bind](#use_bind), [sequence](#sequence), [clipboard](#clipboard)
-- Owner (the human's tools, not the agent's): [doctor](#doctor), [init](#init), [stop](#stop), [journal](#journal), [replay](#replay), [skill](#skill), [serve and --version](#serve-and---version)
+- Owner (the human's tools, not the agent's): [doctor](#doctor), [init](#init), [stop](#stop), [journal](#journal), [replay](#replay), [skill](#skill), [a11y](#a11y), [serve and --version](#serve-and---version)
 
 ## Conventions
 
@@ -33,13 +33,16 @@ compact JSON.
 | 0 | delivered (acting verbs) or observed (observation verbs) |
 | 1 | runtime error: IPC down, window address gone, grim or wtype failed, no such bind, a Lua bind that failed or moved under the call |
 | 2 | usage: bad flag, missing argument, malformed JSON |
-| 3 | refused by a trust layer (confinement scope, authentication dialog, password field, locked session, launcher keyboard grab, strict-mode seat contention), by background mode (something the background cannot do, with what works instead), or a mode gate (HYPRUSE_READONLY for acting verbs, HYPRUSE_CLIPBOARD unset for clipboard) |
+| 3 | refused by a trust layer (confinement scope, authentication dialog, password field, locked session, launcher keyboard grab, strict-mode seat contention), by background mode (something the background cannot do, with what works instead), by a mode gate (HYPRUSE_READONLY for acting verbs, HYPRUSE_CLIPBOARD unset for clipboard), or by hypruse itself when an argument cannot go to Hyprland as given (a NUL byte in it) |
 | 4 | ran but produced no result: wait_for timeout, launch saw no window, ui or marks found no accessibility tree or no elements, click_ui ambiguous or no tree, sequence stopped early |
 
 **Captures** (`screenshot`, `zoom`, `marks`) never print bytes. Line 1 is the
 saved file path, line 2 the coordinate metadata as compact JSON: `geometry`
 [x, y, w, h] in global logical pixels, `scale`, `image` [w, h], `format`,
-`path`. `--out PATH` moves the file there. Read the file to see it. Files land
+`path`. `--out PATH` moves the file there; a `.png` name captures PNG (as
+`--lossless`), and a capture whose format is not the one its name says (a
+PNG too large for the budget comes back JPEG, `marks` is JPEG) stays where
+it is, exit 1. Read the file to see it. Files land
 in `$XDG_RUNTIME_DIR/hypruse/` (tmpfs, newest 20 kept). The map back is
 `global = geometry[:2] + image_pixel / scale`.
 
@@ -112,24 +115,28 @@ Output, one line per fact:
 monitor eDP-1 at 0,0 1920x1080 scale 1.0 ws 7 focused
 ws 3 "3" on eDP-1 windows 1
 ws 7 "7" on eDP-1 windows 3 visible
-win 0x55a447938f40 ws 7 kitty "~" at 964,7 949x1066
-win 0x55a4479a1200 ws 7 firefox "Inbox" at 7,7 950x1066 floating
-win 0x55a44c0a9100 ws 3 btop "btop" at 7,7 1906x1066
+win 0x55a447938f40 ws 7 kitty "~" at 964,7 949x1066 on eDP-1 id 18000002
+win 0x55a4479a1200 ws 7 firefox "Inbox" at 7,7 950x1066 floating on eDP-1 id 18000005
+win 0x55a44c0a9100 ws 3 btop "btop" at 7,7 1906x1066 maximized on eDP-1 id 18000007
 active 0x55a447938f40
 cursor 642,516
 layer top wofi at 660,300 600x400 kind launcher
 ```
 
-A window line ends with flags only when they are true: `floating`,
-`xwayland`, `fullscreen`, `pinned`, `hidden` (an inactive group tab). A
-monitor in DPMS sleep ends with `dpms off`: a capture of it is refused at
+A monitor in DPMS sleep ends with `dpms off`: a capture of it is refused at
 once (it draws no frame), so ask the human to wake it.
 
 Exit codes: 0, 1.
 
 Notes: `at` and the size are global logical pixels, the same space every
 click uses. Window addresses are heap pointers: they die with the window and
-can be reused, so re-read `desktop` rather than trusting an old one. A
+can be reused, so re-read `desktop` rather than trusting an old one; `id` is
+Hyprland's stable id for the window, which no later window reuses. After the
+size come only the facts that apply: `floating`, `fullscreen`, `maximized`
+(not fullscreen: `hypr fullscreen` on it goes fullscreen), `hidden`,
+`pinned`, `xwayland`, `not-drawn` (an inactive tab, a window behind a
+fullscreen one), `group` with every tab's address, `tags`, then the monitor
+after `on`. A
 `layer` line means the compositor tracks the surface, not that it is visible.
 Under HYPRUSE_STRICT this read re-arms the seat guard, so it is the first
 step after a "seat moved" refusal.
@@ -194,12 +201,15 @@ from `geometry`, never assume.
 ## ui
 
 ```
-hypruse ui [--window ADDR] [--name TEXT] [--all]
+hypruse ui [--window ADDR] [--name TEXT] [--all] [--offset N]
 ```
 
 Flags: `--window` (default: the focused window); `--name` keeps elements
 whose accessible name contains TEXT, case-insensitive; `--all` includes
-non-interactive roles (labels, panels) instead of only actionable ones.
+non-interactive roles (labels, panels) instead of only actionable ones;
+`--offset N` starts at element N. One call lists at most 60 elements, and a
+window with more ends the list with
+`note showing elements 0 to 59; more follow, call ui again with offset=60`.
 
 Output, one element per line, indices from 0:
 
@@ -280,7 +290,8 @@ Notes: this is how the owner drives the desktop; run one with `use_bind`.
 An action of `lua` is a bind in a Lua Hyprland config: it names the
 `hl.dsp` dispatcher when it is one, and a bare `lua` runs a Lua function,
 which only its description explains. `use_bind` runs both.
-`keyboard key super+...` never triggers these binds.
+`keyboard key super+...` never triggers these binds: its keys go past
+Hyprland's bind matcher, or are refused when they would reach a bind.
 
 ## wait_for
 
@@ -292,8 +303,13 @@ hypruse wait_for EVENT [--match TEXT] [--timeout S]        (alias: wait-for)
 `layer_open`, `layer_close` (layer-shell surfaces such as launchers and
 notification popups; match on the namespace, for example `wofi`), `urgent`
 (a window demands attention), `screencast` (screen sharing started or
-stopped). `--match` is a case-insensitive substring over the event's fields
-(class, title, workspace name or number, address, namespace). `--timeout` 1-60,
+stopped), `scratchpad` (a special workspace shown, or hidden: then its
+`workspace` is empty; match its name), `fullscreen` (`state=1` when a
+window went fullscreen or maximized, `state=0` when one left it; it names
+no window), `monitor_added`, `monitor_removed`, `keyboard_layout` (match
+the layout's name) and `config_reload` (takes no `--match`). `--match` is
+a case-insensitive substring over the event's fields (class, title,
+workspace name or number, address, namespace, monitor). `--timeout` 1-60,
 default 10.
 
 Output, one line, the event name then its fields:
@@ -317,7 +333,7 @@ timeout: no matching window_open event within 10s
 Exit codes: 0; 1 (event socket unavailable); 4 (timeout).
 
 Notes: the `already:` pre-check exists for filtered `window_open`,
-`window_close`, `workspace` and `layer_open`. A filtered `window_open`
+`window_close`, `workspace`, `layer_open` and `scratchpad`. A filtered `window_open`
 answers `already:` with a matching window that opened since the last acting
 verb or `desktop` (so a window that mapped between your action and the wait
 is not missed; one `desktop` already listed is not new, and each is reported
@@ -331,38 +347,72 @@ and page loads.
 
 ```
 hypruse pointer move X Y
-hypruse pointer click [X Y] [--button left|right|middle] [--double] [--hold-ms MS] [--allow-auth]
-hypruse pointer down [X Y] [--button B] [--allow-auth]
-hypruse pointer up [X Y] [--button B] [--allow-auth]
-hypruse pointer drag X Y TO_X TO_Y [--button B] [--duration-ms MS] [--steps N] [--allow-auth]
-hypruse pointer scroll DY [DX] [--at X Y] [--allow-auth]
+hypruse pointer click [X Y] [--button left|right|middle] [--double|--triple] [--hold-ms MS] [--mods M] [--allow-auth]
+hypruse pointer drag X Y TO_X TO_Y [--button B] [--duration-ms MS] [--steps N] [--mods M] [--allow-auth]
+hypruse pointer scroll DY [DX] [--at X Y] [--mods M] [--allow-auth]
 ```
+
+`--mods` holds keys through the click, drag or scroll: `ctrl`, `shift`,
+`alt` or `super`, joined with `+` (`--mods ctrl+shift`). A combination the
+Hyprland config binds to a compositor action is refused (exit 1), since the
+app would never see it. So is a modifier whose left key the config binds by
+itself (a launcher on a tap of `SUPER_L`), since that bind would run as the
+key goes down or up. `click --hold-ms` keeps the button down that long (up
+to 10000) before releasing; it does not go with `--double` or `--triple`.
+
+`down` and `up` hold a button across steps (a long press, a drag paced by
+hand) and work only inside `hypruse sequence`: a verb's process ends with
+its call, and its exit releases whatever it holds. `down` presses a button
+(at `X Y`, or where the cursor is), a `move` step then drags it with real
+motion, and `up` releases it:
+
+```
+hypruse sequence '[{"op":"pointer","action":"down","x":400,"y":300},
+  {"op":"pointer","action":"move","x":600,"y":300},{"op":"pointer","action":"up"}]'
+```
+
+Until the `up`, a step that would press the held button again (a click,
+double or triple click, drag, `hold_ms` click or second `down`), a drag, a
+`hold_ms` click or a second `down` with any button, or one that changes
+what is under the cursor is refused: `click_ui` or `keyboard --window` in
+the foreground, `use_bind`, a `launch` that opens on
+screen (a shown scratchpad or named workspace included), on a workspace
+hypruse cannot settle before the launch (`+1`, `m+1`, `e+1`, `previous`,
+`empty`, or a bare name no workspace has yet), or of an app that already
+has a window open (the running app opens the new one on screen, whatever
+workspace the launch names; it is found by the program the command names,
+so one reached through an opener such as `xdg-open` or a launcher script is
+not), and `hypr` workspace, focus_window, fullscreen, maximize and
+toggle_special. A plain click (single, double or triple) with another
+button goes through and leaves the hold as it is. A move while the button
+is down is guarded like a drag. An `up` is checked right before the
+release, as the drop it is: refused at `X Y`, the button is released back
+where the cursor was. An `up` with no point releases whichever button is
+held, and says so when none is; refused, it releases the button back where
+the `down` pressed (the error says where). A sequence stopped before its
+`up` releases the hold it made, and one whose steps end with a button still
+held is refused (exit 2) before any step runs: the process would release it
+as it exits. Under HYPRUSE_STRICT an `up` with no point does not record the
+seat for the seat guard, so when the drop moves the focus, or the human
+moved the mouse meanwhile, the next action is refused until the desktop is
+read again.
 
 Plus `--background` / `--foreground`, `--then`, `--dry-run`, `--json`. Coordinates are global logical pixels.
 `click` and `scroll` without a point act at the current cursor. `DY > 0`
 scrolls content down (discrete wheel notches). Every cursor move is a warp
 followed by a one-pixel there-and-back motion, so apps that ignore warps
 (XWayland, Wine and GameMaker games) still see the pointer move and hover.
-`drag` holds the button across `--steps` moves (1-100, default 12) spread
-over `--duration-ms` (0-5000, default 200) and ends exactly on `TO_X TO_Y`;
-slow it down for an app that samples the mouse once per frame.
-`click --hold-ms` keeps the button down that long (up to 10000) before
-releasing. `down` presses a button (at `X Y`, or where the cursor is) and
-leaves it held across calls until `up`, so a hold can be paced by hand:
-`down`, `move` (real motion, so it drags), `screenshot` mid-hold, `up`. A
-move while a button is down is guarded like a drag. An `up` is checked
-right before the release, as the drop it is: refused at `X Y`, the button
-is released back where the cursor was; an `up` with no `X Y` of the held
-button always ends the hold, and refused, releases it back where the
-`down` pressed (the error says where). One button at a time: a second
-`down` is an error. `hypruse stop` releases a button a `down`
-left held, and a `sequence` that stops before its `up` releases it too.
+`drag` is paced like a hand: it waits a moment after the press and again
+before the release, and moves in steps of at most 10 px (at least 21 of
+them, at most 100), ending exactly on `TO_X TO_Y`. `--steps` (1-100) and
+`--duration-ms` (0-5000) set the number of moves and the time they are
+spread over instead; slow it down for an app that samples the mouse once
+per frame.
 
 Output:
 
 ```
 click ok; cursor now at (800, 60)
-down ok; cursor now at (800, 60); the left button is held down until pointer action='up'
 ```
 
 When a launcher or on-screen keyboard layer covers the point the click is
@@ -372,6 +422,14 @@ delivered to that layer and the line says so:
 click ok; cursor now at (700, 400); NOTE: the launcher layer 'wofi' covers this point, so the input went to it, not to any window beneath
 ```
 
+A drag reports what it sent, not what the app did with it, because hypruse
+cannot see a drop land. Check the result with `--then screenshot` or
+`--then ui`:
+
+```
+drag sent, not verified: left pressed at (600, 350), moved to (900, 350) and released; cursor now at (900, 350); hypruse cannot see whether the app took the drop, so check it with then='screenshot' or 'ui'
+```
+
 Exit codes: 0, 1, 2, 3.
 
 Notes: the last resort, after `click_ui` has nothing to offer and `zoom` has
@@ -379,8 +437,8 @@ sharpened the estimate. `drag` guards both ends against confinement. A
 locked session refuses every action except `move`. `--allow-auth` overrides
 the refusal to click over a system authentication dialog, and only a human's
 explicit intent justifies it; under HYPRUSE_AUTH_GUARD=strict it also lets a
-middle click (`click`, `down` or `drag`) into a window with a password field
-through, which is refused otherwise because a middle click pastes. A window
+middle click (`click`, `drag` or a `down` step, with `--mods` too) into a
+window with a password field through, which is refused otherwise because a middle click pastes. A window
 whose tree cannot be read in full, with no password field found, is not
 refused. The pointer is the human's own cursor: by
 default it is refused (exit 3) where its input would land on a window other
@@ -396,11 +454,16 @@ hypruse keyboard key COMBO [--window ADDR] [--allow-auth]
 ```
 
 Plus `--background` / `--foreground`, `--then`, `--dry-run`, `--json`.
-`TEXT` is literal and unicode-safe; `-` reads it from stdin. `COMBO` is
+`TEXT` is literal and unicode-safe, except into an XWayland window, which
+gets only the characters the first keyboard layout has keys for (see below);
+`-` reads it from stdin. `COMBO` is
 `ctrl+shift+t`, `esc`, `F5`, `enter`, `tab`, `backspace`, `pgup`, `pgdn`,
 `up`/`down`/`left`/`right`, or any XKB keysym. `--window` says where the
 keys go. The window the human is in is focused first (50 ms settle) and
-typed into. Any other window gets them in the background: text goes into
+typed into, with sendshortcut on the first keyboard layout, which hands the
+keys to the app past Hyprland's binds; text or a key that layout lacks goes
+to a Wayland window through wtype instead. Any other window gets them in
+the background: text goes into
 its text field through the accessibility interface when the window has a
 focused field or only one, otherwise key by key through sendshortcut on the
 keyboard layout, and a combo always goes through sendshortcut.
@@ -408,8 +471,10 @@ keyboard layout, and a combo always goes through sendshortcut.
 Output, on the human's window:
 
 ```
-typed 5 characters into 0x55a447938f40
-pressed ctrl+l into 0x55a447938f40
+typed 5 characters into 0x55a447938f40 with sendshortcut
+pressed ctrl+l into 0x55a447938f40 with sendshortcut
+typed 3 characters into 0x55a447938f40
+typed 5 characters into 0x55a4479a1c20 with sendshortcut (an XWayland window)
 ```
 
 In the background:
@@ -442,7 +507,20 @@ through (type each part in its own call); a character the keyboard
 layout has no key for when the text cannot go through the accessibility
 interface (checked before any key is sent), an XWayland window or a
 keyboard switched away from its first layout on the sendshortcut path, and
-no `--window` under HYPRUSE_BACKGROUND=1. Typed text never appears in a
+no `--window` under HYPRUSE_BACKGROUND=1. On the human's screen an XWayland
+window gets its keys through sendshortcut too, so the layout limits are
+refused there as well (exit 3, before the window is focused), and no key is
+sent if the window lacks keyboard focus once focused (exit 3). For an
+XWayland window such a layout refusal does not suggest `--foreground`,
+which would refuse the same keys. What goes through wtype (text or a key
+the layout lacks, keys on another layout, keys while a launcher or lock
+screen holds the keyboard) is refused before anything is sent (exit 1) when
+a Hyprland bind in the submap the human is in waits on one of wtype's
+keycodes (the N different characters of a text take keycodes 9 to 8+N, a
+combo's key keycode 9, which Hyprland reads as Escape), and while a `pointer
+down` step holds a button. After keys on the human's screen hypruse hands the
+app its Num Lock, Caps Lock and layout back, which Hyprland's key path
+leaves cleared. Typed text never appears in a
 result: the field is described as holding the typed text, or not, and `ui`
 shows its value. Newlines, tabs and backspaces are always sent as keys.
 Keys reach the control the app itself has focused, which in the background
@@ -455,6 +533,7 @@ first.
 ```
 hypruse click_ui NAME [--window ADDR] [--index I] [--button B] [--double] [--allow-auth]   (alias: click-ui)
 hypruse click_ui --mark N [--button B] [--double] [--allow-auth]
+hypruse click_ui NAME|--mark N [--window ADDR] [--index I] --value N | --text TEXT|- [--allow-auth]
 ```
 
 Plus `--background` / `--foreground`, `--then`, `--dry-run`, `--json`. Exactly one of `NAME` or `--mark`.
@@ -491,6 +570,25 @@ another window of the same title or size (the tree cannot tell them apart),
 focusing a field in GTK 4 (it does not allow it), and focusing a GTK 2 or 3
 field (or one whose toolkit cannot be read) while Hyprland's
 `focus_on_activate` is on for that window.
+
+`--value N` or `--text TEXT` sets the control instead of clicking it, in any
+window, through the accessibility interface, without the pointer or a focus
+change. `--value` moves a slider or spin button and takes the control's own
+units, the `value` that `ui` prints, not its percent. `--text` replaces a
+text field's whole contents (`-` reads stdin), where `keyboard type` adds at
+the caret. The result reads the control back:
+
+```
+set slider 'Level' to 40 through its accessibility value (no pointer, the human's focus untouched) in yad; now: 40 (40%)
+replaced the text of text 'City' with 9 characters through its accessibility text (no pointer, the human's focus untouched) in yad; the field now holds the given text (9 characters)
+```
+
+`; no change seen` means the app ignored the write, and `not the N asked for`
+means it holds another number (a spin button rounds to its digits). Exit 1:
+a value outside the control's range or not a finite number, a control with
+no accessibility value or editable text, or text for a spin button (it takes
+`--value`). Exit 3: a password field without `--allow-auth`, or a control in
+a window the tree cannot tell apart from another of the same app.
 
 An ambiguous name prints the tool's note and the candidates, and exits 4
 (`index=N` in the note is `--index N` on the CLI):
@@ -530,13 +628,22 @@ hypruse hypr focus_window ADDR
 hypruse hypr move_window ADDR WS
 hypruse hypr close_window ADDR
 hypruse hypr fullscreen [ADDR]
+hypruse hypr maximize [ADDR]
 hypruse hypr toggle_floating [ADDR]
+hypruse hypr toggle_pin [ADDR]
+hypruse hypr place_window ADDR X Y
+hypruse hypr resize_window ADDR W H
+hypruse hypr center_window ADDR
+hypruse hypr toggle_special [NAME]
 ```
 
 Plus `--then`, `--dry-run`, `--json`. `WS` is a number, a name,
 `special:name`, or a Hyprland relative form (`+1`, `e+1`, `previous`);
 punctuation such as quotes, brackets, `;`, `=` and `,` is refused (exit 1).
-`ADDR` is an address from `desktop`.
+`ADDR` is an address from `desktop`. `X Y` is the window's new top-left in
+global logical pixels (the space of `at`); `W H` its new size. `NAME` is a
+scratchpad's name with or without `special:`, and no name means Hyprland's
+unnamed one, `special:special`.
 
 Output, one line:
 
@@ -546,16 +653,45 @@ focused 0x55a4479a1200
 moved 0x55a4479a1200 to workspace 3
 closed 0x55a4479a1200
 fullscreen toggled
+maximize toggled
 floating toggled
 fullscreen toggled on 0x55a4479a1200 (kitty, 0x55a4479a1200#18000002)
 fullscreen toggled on 0x55a4479a1200 (kitty, 0x55a4479a1200#18000002) (its focus checked right before; hyprlang's fullscreen acts on whichever window has the focus)
 floating toggled on 0x55a4479a1200 (kitty, 0x55a4479a1200#18000002)
+pin toggled
+moved 0x55a4479a1200 to (100, 80); Hyprland reports it at (100, 80), 900x600
+resized 0x55a4479a1200 to 900x600; Hyprland reports it at (60, 50), 900x600
+centered 0x55a4479a1200 at (510, 240); Hyprland reports it at (510, 240), 900x600
+special:term is shown on eDP-1
+special:term is hidden
 ```
 
-With no `ADDR`, `fullscreen` and `toggle_floating` act on the window that
-was active when the call was checked and name it with its key. Floating
-(and fullscreen under the Lua config manager, the first fullscreen line)
-is sent to that window by address; hyprlang's fullscreen acts on
+`toggle_pin`, `place_window`, `resize_window` and `center_window` work on a
+floating window that is not fullscreen or maximized; any other is refused
+with exit 1 and the action that fixes it (`toggle_floating`, `fullscreen`
+or `maximize`). A window keeps its middle on its own monitor, and a size
+larger than that monitor is refused. To move a window to another monitor,
+`move_window` it to the workspace that monitor shows (`desktop` lists each
+monitor's `active_workspace`).
+
+`place_window`, `center_window` and `resize_window` read the window back
+after Hyprland answers and report where it is now. A resize keeps the
+window's middle, so its top-left moves. An app holds its window to its own
+minimum and maximum size only when it answers the new size, so a resize
+keeps reading for up to 0.3 seconds until the size changes; an app slower
+than that is reported at the size Hyprland gave it. When the window is not
+where or how big was asked (the app's minimum or maximum size, or
+`misc:float_force_onscreen`), the reply says so instead of claiming it:
+
+```
+asked Hyprland to resize 0x55a4479a1200 to 300x200, but it reports 0x55a4479a1200 at (360, 290), 400x300 (an app can hold its window to its own minimum or maximum size)
+```
+
+With no `ADDR`, `fullscreen`, `maximize`, `toggle_floating` and
+`toggle_pin` act on the window that was active when the call was checked
+and name it with its key. Floating and pinning (and fullscreen and
+maximize under the Lua config manager, the first fullscreen line) are sent
+to that window by address; hyprlang's fullscreen acts on
 whichever window has the focus, so there the focus is read again right
 before it, the result says so (the second line), and a focus that moved
 since the check is refused.
@@ -580,12 +716,26 @@ Exit codes: 0, 1, 2, 3.
 Notes: pure IPC, milliseconds, no image; the first choice for anything
 window- or workspace-shaped. `move_window` is silent (the workspace does not
 switch). `focus_window` on a window that lives on another workspace switches
-to that workspace, visibly. Window-targeted actions are refused outside
-HYPRUSE_CONFINE (exit 3); `workspace` is never confined. Under
-HYPRUSE_BACKGROUND=1, `workspace`, `focus_window` and `fullscreen` are
-refused because they change the human's view, `move_window` takes only the
-agent's workspaces, and window actions work only on windows the agent
-opened there (a window the human put on one of them is theirs). Closing
+to that workspace, visibly. `fullscreen` and `maximize` with `ADDR` toggle
+that window on a Lua config; in automatic background mode they refuse
+(exit 3) a window the human is not in whose workspace is on screen, since
+Hyprland takes the human's keyboard focus when another window there goes
+fullscreen or maximized. On a hyprlang config Hyprland can only toggle the
+focused window, so they focus `ADDR` first, in the same request as the
+toggle; in automatic background mode they refuse (exit 3) any window the
+human is not in, since focusing it would pull the human to its workspace.
+In automatic background mode `toggle_pin` also refuses (exit 3) a window
+the human is not in, since a pinned window shows on every workspace, the
+human's included.
+Window-targeted actions are refused outside
+HYPRUSE_CONFINE (exit 3); `workspace` and `toggle_special` are never
+confined. `toggle_special` acts on the focused monitor. Under
+HYPRUSE_BACKGROUND=1, `workspace`, `focus_window`, `fullscreen`,
+`maximize`, `toggle_pin` and `toggle_special` are refused because they
+change the human's view, as is `toggle_floating` with no `ADDR`, which acts
+on the human's focused window; `move_window` takes only the agent's
+workspaces, and window actions work only on windows the agent opened
+there (a window the human put on one of them is theirs). Closing
 a window can discard unsaved work: confirm first.
 
 ## launch
@@ -613,13 +763,18 @@ The `note` line also says when an app that was already running (a browser)
 opened its window from the running process on another workspace and was
 moved, and whether that was on the human's screen, where it took their
 focus; under HYPRUSE_BACKGROUND=1 that also prints a `warning` line. The
-verb waits for its own window, one on the requested workspace or of the
-launched program's class, and ignores any other that opens meanwhile. No
-window within the wait prints the note and exits 4:
+verb waits for its own window, one on the requested workspace, one whose
+process carries the token the launch exports (`HYPRUSE_LAUNCH`), or one of
+the launched program's class, and ignores any other that opens meanwhile.
+No window within the wait prints the note and exits 4:
 
 ```
-launched, but no new window appeared within 8s, slow or single-instance apps may open late and on their own workspace; call desktop() to find the window, then hypr move_window if needed
+no new window appeared within 8s, and Hyprland does not report whether the command ran: one the shell could not run (a misspelled program, or one not on Hyprland's PATH) fails without a word. A slow or single-instance app may also open late and on its own workspace; call desktop() to find the window, then hypr move_window if needed
 ```
+
+The note goes on to say that a window the command opens within two minutes
+is still recorded as the agent's (HYPRUSE_CONFINE=launched, HYPRUSE_MARK)
+when hypruse next looks.
 
 Exit codes: 0, 1, 2, 3, 4.
 
@@ -631,7 +786,13 @@ the agent did not open, or on screen, is skipped, and
 HYPRUSE_CONFINE=workspace:... narrows them. Under HYPRUSE_BACKGROUND=1 a
 `--workspace` outside them, or on screen, is refused (exit 3), and the
 command still runs as given: never launch one that drives the desktop. Windows it opened join the `launched` confinement scope and are tagged
-under HYPRUSE_MARK. Exit 4 does not mean the app failed: check `desktop`.
+under HYPRUSE_MARK. Exit 4 cannot tell a slow app from a command that
+failed: check `desktop`.
+A command with its own leading rule block (`[float] foot`) runs as given
+only when it opens on the human's workspace with no `--workspace`
+(`--foreground`, or with background mode off). Hyprland reads one block, so
+one placed on a workspace, the agent's own included, is refused (exit 1), and
+so is a block with no closing `]`.
 
 ## use_bind
 
@@ -758,7 +919,7 @@ Output, one line per check, then a verdict:
 [ok]   pointer      virtual-pointer handshake ok
 [ok]   screenshot   grim capture ok (412 bytes)
 [ok]   window shots grim -T: a window screenshot is the window itself, even hidden or covered
-[ok]   mode         screenshots: file mode
+[ok]   mode         screenshots: image mode
 [ok]   skill        agent skill installed at /home/you/.agents/skills/hypruse
 
 All checks passed. hypruse is ready.
@@ -790,6 +951,24 @@ hypruse stop
 Signals a running server to shut down gracefully, releasing any held pointer
 button and clearing the activity beacon. Prints `stopped hypruse (pid N)`.
 The owner's panic bind; the agent does not run it.
+
+## a11y
+
+```
+hypruse a11y [on|off]
+```
+
+The session-wide accessibility switch (`org.a11y.Status.IsEnabled`). Bare, it
+prints `session accessibility switch: on` or `off` and whether
+`HYPRUSE_LAUNCH_A11Y` is set; exit 1 when the switch cannot be read. `on` and
+`off` write it, read it back and print `session accessibility switch: on (was
+off)`; exit 1 when the bus refused or did not keep the value, 3 under
+HYPRUSE_READONLY. Chrome builds a tree only with both this switch (or
+`ACCESSIBILITY_ENABLED=1` in its environment) and
+`--force-renderer-accessibility` in its flags file, after a restart; either
+one alone gives none. Qt 6 apps pick the switch up while running. It
+changes every app in the user's session, so it is the owner's verb: tell the
+user to run it, and do not run `on` or `off` yourself.
 
 ## journal
 

@@ -609,6 +609,8 @@ def journaled_hypr(tmp_path, monkeypatch):
                         lambda cmd: win if cmd == "activewindow" else [win])
     sent: list[tuple] = []
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: sent.append(a))
+    monkeypatch.setattr(srv.hyprctl, "focus_and_fullscreen",
+                        lambda *a, **k: sent.append(("focus_and_fullscreen", *a)))
     monkeypatch.setattr(srv, "_close_and_confirm", lambda target: f"closed {target}")
     monkeypatch.setattr(srv, "_focus_landed", lambda *a: None)
     monkeypatch.setattr(srv.trust, "remember_seat", lambda: None)

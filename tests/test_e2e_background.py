@@ -27,6 +27,7 @@ from hypruse.a11y import connect as real_a11y_connect  # noqa: E402
 from hypruse.dbuswire import connection as real_dbus_connection  # noqa: E402
 from hypruse.hyprctl import batch_query as real_batch_query  # noqa: E402
 from hypruse.hyprctl import query as real_query  # noqa: E402
+from hypruse.hyprctl import socket_path as realsocket_path  # noqa: E402
 from hypruse.trust import _compositor_locked as real_compositor_locked  # noqa: E402
 from hypruse.trust import session_locked as real_session_locked  # noqa: E402
 
@@ -53,6 +54,7 @@ def live(monkeypatch):
     environment leaves it unless a test sets it, and every window this
     test opened closed afterwards."""
     monkeypatch.setattr(hyprctl, "_provider", None)
+    monkeypatch.setattr(hyprctl, "socket_path", realsocket_path)
     monkeypatch.setattr(hyprctl, "batch_query", real_batch_query)
     monkeypatch.setattr(hyprctl, "query", real_query)
     monkeypatch.setattr(trust, "session_locked", real_session_locked)
@@ -132,6 +134,18 @@ def test_keys_reach_a_hidden_window_through_sendshortcut(live):
     assert _seat() == live["before"], _MOVED
 
 
+def test_a_long_text_arrives_whole_and_in_order_across_batches(live):
+    # more keys than two full [[BATCH]] requests hold, so three requests
+    addr = live["open"]("Name", "City", title="hypruse-bg-long")
+    srv.click_ui(name="City", window=addr)
+    text = "Paris 1@ " * 17
+    assert len(text) > 2 * hyprctl.KEYS_PER_BATCH
+    out = str(srv.keyboard("type", text=text, window=addr))
+    assert "sendshortcut" in out and f"{len(text)} keys" in out, out
+    assert _control(addr, "City").get("value") == text, out
+    assert _seat() == live["before"], _MOVED
+
+
 def test_the_guarantee_holds_live(live, monkeypatch):
     monkeypatch.setenv("HYPRUSE_BACKGROUND", "1")
     addr = live["open"]("Agree:CHK", title="hypruse-bg-guarantee")
@@ -145,3 +159,34 @@ def test_the_guarantee_holds_live(live, monkeypatch):
     with pytest.raises(trust.TrustError, match="window="):
         srv.keyboard("type", text="x")
     assert _seat() == live["before"], _MOVED
+
+
+def _by_role(addr: str, role: str) -> dict:
+    found = [c for c in srv._ui_read(addr, actionable=False) if c.get("role") == role]
+    assert found, f"no {role} in {addr}"
+    return found[0]
+
+
+def test_a_slider_a_spin_button_and_a_field_are_set_unseen(live):
+    # yad gives each field a mnemonic label, so a name finds the control
+    # through its label; the slider and the spin button have no name of
+    # their own, so they are read back by role
+    addr = live["open"]("Level:SCL", "Count:NUM", "City", title="hypruse-bg-set")
+    out = str(srv.click_ui(name="Level", window=addr, value=40))
+    assert "accessibility value" in out and "now: 40 (40%)" in out, out
+    assert _by_role(addr, "slider").get("value") == 40.0
+    assert _seat() == live["before"], _MOVED
+
+    out = str(srv.click_ui(name="Count", window=addr, value=7))
+    assert "now: 7 (" in out, out
+    assert _by_role(addr, "spin button").get("value") == 7.0
+    assert _seat() == live["before"], _MOVED
+
+    out = str(srv.click_ui(name="City", window=addr, text="Bonjour ✓"))
+    assert "the field now holds the given text (9 characters)" in out, out
+    assert _control(addr, "City").get("value") == "Bonjour ✓"
+    assert _seat() == live["before"], _MOVED
+
+    with pytest.raises(ValueError, match="outside the range"):
+        srv.click_ui(name="Level", window=addr, value=101)
+    assert _by_role(addr, "slider").get("value") == 40.0

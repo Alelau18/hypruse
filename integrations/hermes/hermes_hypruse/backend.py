@@ -227,7 +227,8 @@ def _path(text: str) -> str | None:
         return "accessibility"
     if "with sendshortcut" in text:
         return "sendshortcut"
-    if text.startswith(("clicked ", "click ok", "drag ok", "scroll ok", "move ok")):
+    # a drag answers "drag sent, not verified: ...", and "drag ok" on older hypruse
+    if text.startswith(("clicked ", "click ok", "drag sent, ", "drag ok", "scroll ok", "move ok")):
         return "pointer"
     if text.startswith(("typed ", "pressed ")):
         return "keyboard"
@@ -755,10 +756,13 @@ class HypruseBackend(ComputerUseBackend):
         if button not in ("left", "right", "middle"):
             return _refuse(action, f"unknown button {button!r}: left, right or middle")
         if click_count not in (1, 2):
-            return _unsupported(action, f"hypruse clicks once or twice, not {click_count} times")
+            return _unsupported(action, f"this provider clicks once or twice, not {click_count} "
+                                        "times: hypruse's pointer can triple click, but this "
+                                        "provider does not pass that on yet")
         if modifiers:
-            return _unsupported(action, "hypruse cannot hold modifier keys during a click; press "
-                                        "a key combo with key instead", delivery_mode)
+            return _unsupported(action, "this provider does not pass modifier keys on to a "
+                                        "click yet, although hypruse's pointer can hold them; "
+                                        "press a key combo with key instead", delivery_mode)
         extra = [] if button == "left" else ["--button", button]
         if click_count == 2:
             extra.append("--double")
@@ -789,7 +793,8 @@ class HypruseBackend(ComputerUseBackend):
              button: str = "left", modifiers: list[str] | None = None,
              delivery_mode: str | None = None, bring_to_front: bool = False) -> ActionResult:
         if modifiers:
-            return _unsupported("drag", "hypruse cannot hold modifier keys during a drag",
+            return _unsupported("drag", "this provider does not pass modifier keys on to a "
+                                        "drag yet, although hypruse's pointer can hold them",
                                 delivery_mode)
         button = (button or "left").lower()
         if button not in ("left", "right", "middle"):
@@ -818,7 +823,8 @@ class HypruseBackend(ComputerUseBackend):
                x: int | None = None, y: int | None = None, modifiers: list[str] | None = None,
                delivery_mode: str | None = None, bring_to_front: bool = False) -> ActionResult:
         if modifiers:
-            return _unsupported("scroll", "hypruse cannot hold modifier keys during a scroll",
+            return _unsupported("scroll", "this provider does not pass modifier keys on to a "
+                                          "scroll yet, although hypruse's pointer can hold them",
                                 delivery_mode)
         steps = max(1, min(50, int(amount or 3)))
         delta = {"down": (steps, 0), "up": (-steps, 0), "right": (0, steps), "left": (0, -steps)}
@@ -872,6 +878,6 @@ class HypruseBackend(ComputerUseBackend):
 
     def set_value(self, value: str, element: int | None = None) -> ActionResult:
         return _unsupported("set_value", (
-            "hypruse has no set-value verb. For a text field, click it by element, then type; for "
-            "a check box or button, click it by element; for a dropdown, click it and then click "
-            "the option."))
+            "this provider does not map set_value yet. For a text field, click it by element, "
+            "then type; for a check box or button, click it by element; for a dropdown, click it "
+            "and then click the option."))

@@ -1009,15 +1009,15 @@ def test_init_marking_warns_instead_of_dying_when_the_rule_will_not_install(
         ("omarchy-osd", "unknown"),
         # Noctalia 5 (src/shell)
         ("noctalia-bar-default", "bar"),
-        ("noctalia-panel", "launcher"),  # on Hyprland the panel holds the keyboard itself
+        ("noctalia-panel", "panel"),  # holds the keyboard itself, and may be its polkit prompt
         ("noctalia-panel-click-shield", "launcher"),  # what it lays over the screen elsewhere
-        ("noctalia-attached-panel", "launcher"),
+        ("noctalia-attached-panel", "panel"),
         ("noctalia-overview-launcher", "launcher"),
         ("noctalia-window-switcher", "launcher"),
         ("noctalia-screenshot-region", "launcher"),
         ("noctalia-annotate", "launcher"),
-        ("noctalia-desktop-widgets-editor", "panel"),
-        ("noctalia-lockscreen-widgets-editor", "panel"),  # not a lock screen
+        ("noctalia-desktop-widgets-editor", "editor"),
+        ("noctalia-lockscreen-widgets-editor", "editor"),  # not a lock screen
         ("noctalia-dock", "bar"),
         ("noctalia-notification", "notifications"),
         ("noctalia-osd", "notifications"),
@@ -1058,6 +1058,19 @@ def test_polkit_layer_outranks_a_launcher_for_the_keyboard(monkeypatch, order):
     monkeypatch.setattr(trust.hyprctl, "query", lambda cmd: raw)
     with pytest.raises(trust.TrustError, match="authentication"):
         trust.guard_keyboard_layer(False, False)
+
+
+def test_pointer_refuses_to_click_under_a_noctalia_panel(monkeypatch):
+    # Noctalia draws its polkit prompt on its generic panel layer
+    raw = {"DP-1": {"levels": {"3": [
+        {"namespace": "noctalia-panel", "x": 0, "y": 0, "w": 1920, "h": 1080}
+    ]}}}
+    monkeypatch.delenv("HYPRUSE_CONFINE", raising=False)
+    monkeypatch.setattr(trust.hyprctl, "query", lambda cmd: raw)
+    _batch(monkeypatch, MON, [])
+    with pytest.raises(trust.TrustError, match="authentication prompt"):
+        trust.guard_pointer(500, 500)
+    trust.guard_pointer(500, 500, allow_auth=True)  # a human-intended entry passes
 
 
 def test_pointer_refuses_to_click_a_polkit_layer(monkeypatch):
@@ -1513,7 +1526,7 @@ LONE_PANEL = {"DP-1": {"levels": {"2": [
     {"namespace": "noctalia-panel", "x": 760, "y": 240, "w": 400, "h": 600}]}}}
 
 
-def test_a_lone_noctalia_panel_is_refused_as_a_launcher(monkeypatch):
+def test_a_lone_noctalia_panel_is_refused(monkeypatch):
     # review of e44b442: on Hyprland Noctalia lays no click shield behind its
     # panels (it uses the compositor's focus grab), so its launcher, control
     # center and polkit prompt map as a lone noctalia-panel holding the keyboard
@@ -1525,3 +1538,43 @@ def test_a_lone_noctalia_panel_is_refused_as_a_launcher(monkeypatch):
         trust.guard_keyboard_layer(False, False)
     with pytest.raises(trust.TrustError, match="noctalia-panel"):
         trust.guard_covering_layer(900, 500)  # a click_ui point under it
+
+
+def test_typing_into_a_lone_noctalia_panel_needs_the_credential_consent(monkeypatch):
+    # the panel may be Noctalia's polkit prompt: typing with no window= into
+    # it is refused like an authentication prompt unless a human intends it
+    monkeypatch.delenv("HYPRUSE_CONFINE", raising=False)
+    monkeypatch.setattr(trust.hyprctl, "query", lambda cmd: LONE_PANEL)
+    with pytest.raises(trust.TrustError, match="shell panel 'noctalia-panel'"):
+        trust.guard_keyboard_layer(False, False)
+    with pytest.raises(trust.TrustError, match="shell panel"):
+        trust.guard_keyboard_layer(False, "yes")  # only allow_auth=True is consent
+    assert "noctalia-panel" in trust.guard_keyboard_layer(False, True)
+
+
+@pytest.mark.parametrize("raw, want", [
+    (LONE_PANEL, "noctalia-panel"),
+    (_layer("noctalia-desktop-widgets-editor", level="1"), None),  # noted, not a grabber
+    (_layer("notes"), None),
+    ({"DP-1": {"levels": {"3": [
+        {"namespace": ns, "x": 0, "y": 0, "w": 9, "h": 9}
+        for ns in ("omarchy-menu", "noctalia-panel", "omarchy-polkit")]}}}, "omarchy-polkit"),
+])
+def test_keyboard_grabber_names_only_a_layer_of_a_grabbing_kind(monkeypatch, raw, want):
+    monkeypatch.setattr(trust.hyprctl, "query", lambda cmd: raw)
+    got = trust.keyboard_grabber()
+    assert (got and got["namespace"]) == want if want else got is None
+
+
+def test_keyboard_grabber_is_none_when_the_layers_cannot_be_read(monkeypatch):
+    _layers_down(monkeypatch)
+    assert trust.keyboard_grabber() is None
+
+
+def test_a_widget_editor_is_only_noted_even_under_confinement(monkeypatch):
+    # a Noctalia widget editor takes the keyboard on demand: noted, never refused
+    raw = _layer("noctalia-desktop-widgets-editor", level="1")
+    monkeypatch.setattr(trust.hyprctl, "query", lambda cmd: raw)
+    monkeypatch.setenv("HYPRUSE_CONFINE", "class:kitty")
+    assert "may hold the keyboard" in trust.guard_keyboard_layer(True, False)
+    trust.guard_covering_layer(5, 5)  # not a layer that steals a click

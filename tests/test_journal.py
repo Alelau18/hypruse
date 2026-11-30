@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from hypruse import journal
+from hypruse import hyprctl, journal
 from hypruse import server as srv
 from hypruse.trust import TrustError
 
@@ -98,6 +98,19 @@ def test_refusal_is_recorded_as_refused(journal_file):
     (entry,) = entries(journal_file)
     assert entry["outcome"] == "refused"
     assert "confinement scope" in entry["error"]
+
+
+def test_a_hyprctl_argument_refusal_is_recorded_as_refused(journal_file):
+    @journal.journaled("act")
+    def smuggles() -> str:
+        hyprctl.refuse_argument("foot\0rm -rf ~")
+        return "sent"
+
+    with pytest.raises(hyprctl.RequestRefused):
+        smuggles()
+    (entry,) = entries(journal_file)
+    assert entry["outcome"] == "refused"
+    assert "NUL" in entry["error"]
 
 
 def test_other_failures_are_recorded_as_errors(journal_file):
@@ -285,7 +298,8 @@ def test_the_decorator_preserves_the_signature():
     # FastMCP builds each tool's JSON schema from this
     assert list(inspect.signature(srv.pointer).parameters) == [
         "action", "x", "y", "button", "to_x", "to_y",
-        "scroll_dy", "scroll_dx", "double", "duration_ms", "steps", "hold_ms", "then", "allow_auth",
+        "scroll_dy", "scroll_dx", "double", "triple", "mods", "duration_ms", "steps", "hold_ms",
+        "then", "allow_auth",
         "background",
     ]
     assert srv.pointer.__doc__ and "Mouse in global coordinates" in srv.pointer.__doc__
@@ -486,3 +500,10 @@ def test_the_digest_is_keyed_so_a_short_secret_is_not_recoverable(journal_file, 
     monkeypatch.setattr(journal, "_keys", {})
     acted("type", text="1234")
     assert entries(journal_file)[1]["args"]["text"]["hmac"] == recorded["hmac"]
+
+
+@pytest.mark.parametrize("keys", ["PERIOD", "NTILDE", "shift+EXCLAM"])
+def test_a_key_name_in_another_case_is_digested_like_its_own(keys):
+    # Hyprland reads "PERIOD" as the period key, which types "."
+    assert journal.keys_are_text(keys)
+    assert not journal.keys_are_text("ctrl+PERIOD")

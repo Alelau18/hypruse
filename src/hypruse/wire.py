@@ -38,6 +38,9 @@ PTR_AXIS_SOURCE, PTR_AXIS_STOP, PTR_AXIS_DISCRETE, PTR_DESTROY = 5, 6, 7, 8
 MANAGER_INTERFACE = "zwlr_virtual_pointer_manager_v1"
 SEAT_INTERFACE    = "wl_seat"
 SEAT_EV_NAME      = 1
+SEAT_GET_KEYBOARD = 1  # wl_seat request
+KB_EV_KEYMAP      = 0  # wl_keyboard event: format, fd, size
+KB_RELEASE        = 0  # wl_keyboard request, since wl_seat version 3
 
 # Multi-seat: when HYPRUSE_SEAT names a seat, the virtual pointer is created ON
 # that seat instead of the compositor default. Requires a compositor that
@@ -141,6 +144,23 @@ def scroll_messages(
     return msgs
 
 
+NUDGE_PX = 1.0  # the relative motion after a warp: this far out, then back
+
+
+def nudge_messages(direction: int = 1) -> list[tuple[int, bytes]]:
+    """The (opcode, body) sequence for a relative motion that ends where it
+    started: NUDGE_PX to the right, then back (left first when `direction`
+    is negative). Each motion gets a frame of its own, so a client that
+    merges the events of one frame cannot add them up to nothing."""
+    step = -NUDGE_PX if direction < 0 else NUDGE_PX
+    t = _now_ms()
+    msgs: list[tuple[int, bytes]] = []
+    for dx in (step, -step):
+        msgs.append((PTR_MOTION, struct.pack("<Iii", t, to_fixed(dx), 0)))
+        msgs.append((PTR_FRAME, b""))
+    return msgs
+
+
 # --- live connection ---------------------------------------------------------
 
 
@@ -188,6 +208,9 @@ class VirtualPointer:
         self._seat = self._resolve_seat(globals_seen)
         # tracked cursor position, established lazily by move_to()
         self._pos: tuple[float, float] | None = None
+        # the keyboard that holds modifiers through a pointer action, there
+        # only while it holds them (mod_keys)
+        self._mod_kb: int | None = None
 
         self._pointer = self._new_id()
         self._send(self._manager, MGR_CREATE_POINTER, struct.pack("<II", self._seat, self._pointer))
@@ -275,11 +298,14 @@ class VirtualPointer:
         done_cb = self._new_id()
         self._send(DISPLAY_ID, REQ_SYNC, struct.pack("<I", done_cb))
         globals_seen: list[tuple[int, str, int]] = []
+        fds: list[int] = self.__dict__.setdefault("_fds", [])
         while True:
             try:
-                chunk = self._sock.recv(65536)
+                # a keymap event carries its file descriptor alongside
+                chunk, got, _flags, _addr = socket.recv_fds(self._sock, 65536, 8)
             except TimeoutError as exc:
                 raise WireError("compositor did not answer sync") from exc
+            fds.extend(got)
             if not chunk:
                 raise WireError("compositor closed the connection")
             self._buf += chunk
@@ -294,7 +320,12 @@ class VirtualPointer:
                 if names is not None and obj in names and opcode == SEAT_EV_NAME:
                     slen = struct.unpack_from("<I", body, 0)[0]
                     names[obj] = body[4 : 4 + slen - 1].decode(errors="replace")
+                if obj == getattr(self, "_keymap_reader", None) and opcode == KB_EV_KEYMAP:
+                    self._keymap = _read_keymap(body, fds.pop(0) if fds else None)
                 if obj == done_cb and opcode == 0:  # wl_callback.done
+                    # every event before it has been read, with its descriptor
+                    while fds:
+                        os.close(fds.pop())
                     return globals_seen
 
     # -- pointer actions --
@@ -312,25 +343,6 @@ class VirtualPointer:
         self._roundtrip()
         if self._pos is not None:
             self._pos = (self._pos[0] + dx, self._pos[1] + dy)
-
-    def nudge(self, direction: int = 1) -> None:
-        """A net-zero relative motion: +1,0 in one frame, then -1,0 in the next
-        (-1 first when `direction` is -1, for a cursor on the layout's right
-        edge, where the compositor would clamp the +1 and keep the -1).
-
-        A cursor warp (the compositor's movecursor) repositions the cursor
-        without sending wl_pointer.motion to every client: XWayland, Wine and
-        GameMaker games in particular never hear about it, so hover and drag
-        do nothing there. Two real motion events at the target point are what
-        a physical mouse would have sent, and they cancel out, so the cursor
-        ends where the warp put it. Two frames, not one: a client sums the
-        motion inside one frame, and a frame that sums to zero is no motion."""
-        step = -1 if direction < 0 else 1
-        for dx in (step, -step):
-            body = struct.pack("<Iii", _now_ms(), to_fixed(dx), 0)
-            self._send(self._pointer, PTR_MOTION, body)
-            self._send(self._pointer, PTR_FRAME)
-        self._roundtrip()
 
     def move_to(self, x: float, y: float,
                 origin: Callable[[], tuple[float, float]] | None = None) -> None:
@@ -361,18 +373,135 @@ class VirtualPointer:
         self._send(self._pointer, PTR_FRAME)
         self._roundtrip()
 
-    def click(self, name: str = "left", *, double: bool = False) -> None:
-        for i in range(2 if double else 1):
+    def click(self, name: str = "left", *, count: int = 1) -> None:
+        """`count` presses in a row: 2 is a double click, 3 a triple."""
+        for i in range(count):
             if i:
                 time.sleep(0.06)
             self.button(name, PRESSED)
             time.sleep(0.02)
             self.button(name, RELEASED)
 
+    def nudge(self, direction: int = 1) -> None:
+        """Real relative motion that ends where it began (nudge_messages),
+        in one roundtrip, -1 first when `direction` is -1 (a cursor on the
+        layout's right edge, where the compositor would clamp the +1 and
+        keep the -1). A warp moves the cursor without the relative-motion
+        event Hyprland sends for a device's own motion, so a client that
+        reads relative motion (XWayland, Wine) never sees the pointer
+        arrive."""
+        for opcode, body in nudge_messages(direction):
+            self._send(self._pointer, opcode, body)
+        self._roundtrip()
+
     def scroll(self, dy: float = 0.0, dx: float = 0.0) -> None:
         """Scroll by wheel notches; positive dy scrolls content down."""
         for opcode, body in scroll_messages(dy, dx, discrete_ok=self._version >= 2):
             self._send(self._pointer, opcode, body)
+        self._roundtrip()
+
+    # -- keyboards on this connection --
+
+    def _new_keyboard(self) -> int:
+        """Bind the manager and create a virtual keyboard on our seat."""
+        vk = [(n, v) for n, i, v in self._globals_cache if i == VK_INTERFACE]
+        if not vk:
+            raise WireError(f"compositor does not advertise {VK_INTERFACE}")
+        # The manager has no destructor and a version 1 wl_seat cannot be
+        # released, so both are bound once per connection and reused: binding
+        # them for every modifier click would leak two compositor objects
+        # each time over a long server life.
+        seat = self._seat
+        if not seat:
+            seat = getattr(self, "_kb_seat", None) or self._bind_default_seat()
+            self._kb_seat = seat
+        mgr = getattr(self, "_vk_mgr", None)
+        if mgr is None:
+            name, version = vk[0]
+            mgr = self._new_id()
+            self._send(
+                self._registry,
+                0,
+                struct.pack("<I", name)
+                + wl_string(VK_INTERFACE)
+                + struct.pack("<II", min(version, 1), mgr),
+            )
+            self._vk_mgr = mgr
+        kb = self._new_id()
+        self._send(mgr, VK_CREATE, struct.pack("<II", seat, kb))
+        self._roundtrip()
+        return kb
+
+    def _bind_default_seat(self) -> int:
+        """Bind the compositor's wl_seat and return its object id, for a
+        keyboard on the default seat.
+
+        A pointer on the default seat passes 0, because
+        create_virtual_pointer's seat is nullable. create_virtual_keyboard's
+        is not: libwayland-server rejects a null seat there, and the
+        compositor posts an error and drops the whole connection, pointer
+        included. wtype binds the advertised wl_seat for the same call.
+        Hyprland advertises one; if a compositor advertises several, this
+        takes the first. The object is only passed as an argument, so
+        version 1 is enough."""
+        seats = [n for n, i, _ in self._globals_cache if i == SEAT_INTERFACE]
+        if not seats:
+            raise WireError(f"compositor does not advertise {SEAT_INTERFACE}")
+        oid = self._new_id()
+        self._send(
+            self._registry,
+            0,
+            struct.pack("<I", seats[0]) + wl_string(SEAT_INTERFACE) + struct.pack("<II", 1, oid),
+        )
+        return oid
+
+    def _upload_keymap(self, kb: int, keymap: bytes) -> None:
+        """The protocol requires a keymap before any key event, passed as an fd."""
+        with tempfile.TemporaryFile() as tf:
+            tf.write(keymap)
+            tf.flush()
+            tf.seek(0)
+            msg = encode_msg(kb, VK_KEYMAP, struct.pack("<II", XKB_KEYMAP_FORMAT_V1, len(keymap)))
+            self._sock.sendmsg(
+                [msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", tf.fileno()))]
+            )
+            self._roundtrip()
+
+    def mod_keys(self, mods: list[str], state: int) -> None:
+        """Press (in the order given) or release (in reverse) modifier keys,
+        to hold them through a click, drag or scroll. They live on a virtual
+        keyboard of this same connection, so the keys and the button reach
+        the compositor in the order sent. The keyboard is made with every
+        modifier in MOD_KEYS, each at its real keycode (see there), when the
+        keys go down, and destroyed once they are up, as wtype destroys its
+        own.
+
+        It must not outlive the hold. Hyprland makes the newest keyboard the
+        seat's keyboard, falls back to the newest one left when a keyboard
+        is destroyed (every wtype run destroys one), and looks sendshortcut's
+        key names up in the seat keyboard's keymap. A modifier keyboard kept
+        for the connection's life became that fallback, and its keymap has
+        only the four modifiers, so every background key after it was
+        refused as not found.
+
+        The keys alone do not hold anything. Hyprland's virtual keyboard
+        records a key event as a pressed key and leaves its modifier state
+        alone; that state, which mouse binds and native clients read, comes
+        only from the modifiers request. So after the keys, the pressed set
+        is announced there, and cleared after the release, as wtype does."""
+        if self._mod_kb is None:
+            kb = self._new_keyboard()
+            self._upload_keymap(kb, _mod_keymap())
+            self._mod_kb = kb
+        for body in mod_key_bodies(mods, state):
+            self._send(self._mod_kb, VK_KEY, body)
+        depressed = mod_mask(mods) if state == PRESSED else 0
+        self._send(self._mod_kb, VK_MODIFIERS, struct.pack("<IIII", depressed, 0, 0, 0))
+        if state == RELEASED:
+            # after the release: Hyprland drops a dead keyboard's keys
+            # without releasing them
+            self._send(self._mod_kb, VK_DESTROY)
+            self._mod_kb = None
         self._roundtrip()
 
     def close(self) -> None:
@@ -399,9 +528,25 @@ class VirtualPointer:
 
 VK_INTERFACE = "zwp_virtual_keyboard_manager_v1"
 VK_CREATE = 0
-VK_KEYMAP, VK_KEY, VK_MODIFIERS = 0, 1, 2
+VK_KEYMAP, VK_KEY, VK_MODIFIERS, VK_DESTROY = 0, 1, 2, 3
 XKB_KEYMAP_FORMAT_V1 = 1
 KEYCODE_BASE = 8  # evdev offset: xkb keycode = evdev + 8
+
+
+def _read_keymap(body: bytes, fd: int | None) -> bytes | str:
+    """The text of a wl_keyboard.keymap event (format, then size; the
+    descriptor travels beside the bytes), or what is wrong with it."""
+    fmt, size = struct.unpack_from("<II", body)
+    if fd is None:
+        return "no file descriptor"
+    try:
+        if fmt != XKB_KEYMAP_FORMAT_V1:
+            return f"format {fmt}"
+        return os.pread(fd, size, 0)
+    except OSError as exc:
+        return str(exc)
+    finally:
+        os.close(fd)
 
 
 def _keymap_for(chars: list[str]) -> bytes:
@@ -490,6 +635,73 @@ def _keymap_for_combo(key: str | None, mods: list[str]) -> tuple[bytes, dict[str
     return km.encode(), codes
 
 
+# The modifiers a pointer action can hold, each at the evdev code of its left
+# key (linux/input-event-codes.h: KEY_LEFTSHIFT, KEY_LEFTCTRL, KEY_LEFTALT,
+# KEY_LEFTMETA), and that key's name in every evdev keymap (xkb adds 8).
+#
+# The real codes matter because not everything reads a code through the
+# keymap this keyboard uploads. Hyprland 0.57.1 matches binds and checks for
+# Escape on the layout in input:kb_layout (CKeybindManager::onKeyEvent,
+# src/keybinds/Manager.cpp:207-212, with the state from
+# updateXKBTranslationState, :827-868), and XWayland apps read the codes on
+# the seat's layout (PR #16). Codes 1 to 4 are Escape, 1, 2 and 3 there, so
+# releasing a held shift right after a drop cancelled it (a Wayland drop
+# stays open until the target finishes, and Escape aborts it:
+# src/protocols/core/DataDevice.cpp:738-767, 857-861), a held super could
+# pass for a digit key in a bind, and an X client could miss the modifier.
+# These four codes are the same modifiers on every layout unless an XKB
+# option moves them (ctrl:swapcaps makes code 29 Caps Lock).
+MOD_KEYS = {"shift": 42, "ctrl": 29, "alt": 56, "logo": 125}
+MOD_KEY_NAMES = {"shift": "LFSH", "ctrl": "LCTL", "alt": "LALT", "logo": "LWIN"}
+
+
+def _mod_keymap() -> bytes:
+    """The keymap of the keyboard that holds modifiers: each MOD_KEYS code
+    under its evdev name, producing its modifier's keysym and mapped onto
+    the XKB real modifier that mod_mask announces for it."""
+    keycodes, symbols, modmap = [], [], []
+    for m, code in MOD_KEYS.items():
+        name = MOD_KEY_NAMES[m]
+        keycodes.append(f"    <{name}> = {code + KEYCODE_BASE};")
+        symbols.append(f"    key <{name}> {{ [ {COMBO_MOD_KEYSYM[m]} ] }};")
+        modmap.append(f"    modifier_map {COMBO_MOD_XKB[m]} {{ <{name}> }};")
+    return (
+        "xkb_keymap {\n"
+        "  xkb_keycodes {\n"
+        f"    minimum = {KEYCODE_BASE};\n"
+        "    maximum = 255;\n"
+        + "\n".join(keycodes)
+        + "\n  };\n"
+        '  xkb_types { include "complete" };\n'
+        '  xkb_compat { include "complete" };\n'
+        '  xkb_symbols "(unnamed)" {\n'
+        + "\n".join(symbols + modmap)
+        + "\n  };\n};\n"
+    ).encode()
+
+
+def mod_key_bodies(mods: list[str], state: int) -> list[bytes]:
+    """zwp_virtual_keyboard_v1.key bodies for modifier keys at their MOD_KEYS
+    codes: pressed in the order given, released in reverse, as a hand does."""
+    order = list(mods) if state == PRESSED else list(reversed(mods))
+    t = _now_ms()
+    return [struct.pack("<III", t, MOD_KEYS[m], state) for m in order]
+
+
+# XKB's eight real modifiers, in mask-bit order. A keymap's modifier_map
+# names one of these for each modifier key, which fixes that key's mask bit.
+XKB_REAL_MODS = ("Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5")
+
+
+def mod_mask(mods: list[str]) -> int:
+    """The modifier mask that holding `mods` sets on _mod_keymap or a keymap
+    from _keymap_for_combo: shift 1, ctrl 4, alt 8, super 64, OR'd together."""
+    mask = 0
+    for m in mods:
+        mask |= 1 << XKB_REAL_MODS.index(COMBO_MOD_XKB[m])
+    return mask
+
+
 class VirtualKeyboard(VirtualPointer):
     """A virtual keyboard on a chosen seat. Reuses VirtualPointer's connection.
 
@@ -514,36 +726,60 @@ class VirtualKeyboard(VirtualPointer):
                 self._send(kb, VK_KEY, struct.pack("<III", _now_ms(), code, state))
             self._roundtrip()
 
-    def _new_keyboard(self) -> int:
-        """Bind the manager and create a virtual keyboard on our seat."""
-        vk = [(n, v) for n, i, v in self._globals_cache if i == VK_INTERFACE]
-        if not vk:
-            raise WireError(f"compositor does not advertise {VK_INTERFACE}")
-        name, version = vk[0]
-        mgr = self._new_id()
-        self._send(
-            self._registry,
-            0,
-            struct.pack("<I", name)
-            + wl_string(VK_INTERFACE)
-            + struct.pack("<II", min(version, 1), mgr),
-        )
-        kb = self._new_id()
-        self._send(mgr, VK_CREATE, struct.pack("<II", self._seat, kb))
-        self._roundtrip()
-        return kb
-
-    def _upload_keymap(self, kb: int, keymap: bytes) -> None:
-        """The protocol requires a keymap before any key event, passed as an fd."""
-        with tempfile.TemporaryFile() as tf:
-            tf.write(keymap)
-            tf.flush()
-            tf.seek(0)
-            msg = encode_msg(kb, VK_KEYMAP, struct.pack("<II", XKB_KEYMAP_FORMAT_V1, len(keymap)))
-            self._sock.sendmsg(
-                [msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", tf.fileno()))]
+    def seat_keymap(self) -> bytes:
+        """The keymap the seat hands every app, byte for byte: what a new
+        wl_keyboard gets first (the seat keyboard's XKB text, with its NUL).
+        The keyboard is released at once, in the same round."""
+        seat = getattr(self, "_reader_seat", None)
+        if seat is None:
+            seats = [(n, v) for n, i, v in self._globals_cache if i == SEAT_INTERFACE]
+            if not seats:
+                raise WireError(f"compositor does not advertise {SEAT_INTERFACE}")
+            name, version = seats[0]
+            seat, self._reader_version = self._new_id(), min(version, 3)
+            self._send(
+                self._registry,
+                0,
+                struct.pack("<I", name) + wl_string(SEAT_INTERFACE)
+                + struct.pack("<II", self._reader_version, seat),
             )
+            self._reader_seat = seat
+        kb = self._new_id()
+        self._keymap_reader, self._keymap = kb, None
+        self._send(seat, SEAT_GET_KEYBOARD, struct.pack("<I", kb))
+        if self._reader_version >= 3:
+            # Hyprland sends the keymap as it makes the keyboard, before
+            # it reads the release
+            self._send(kb, KB_RELEASE)
+        try:
             self._roundtrip()
+        finally:
+            self._keymap_reader = None
+        keymap, self._keymap = self._keymap, None
+        if not isinstance(keymap, bytes):
+            raise WireError(f"the seat gave no XKB keymap ({keymap or 'no keymap event'})")
+        return keymap
+
+    def restore_locks(self, locked: int, group: int) -> None:
+        """Tell the focused app the lock state is `locked` (an XKB mask) on
+        layout `group`, through a virtual keyboard's modifiers request, then
+        destroy the keyboard.
+
+        The keyboard carries the seat's own keymap, byte for byte. Hyprland
+        makes a new virtual keyboard the seat's keyboard, and sends its
+        keymap to the app only when the text differs from the last one it
+        sent (CWLKeyboardResource::sendKeymap); an app that gets a keymap
+        starts over from a cleared state, and when the keyboard is destroyed
+        the seat falls back to another one, whose keymap would then arrive
+        with no modifiers after it. With the same text neither happens, and
+        the app gets one modifiers event: Hyprland adds the modifiers held on
+        every keyboard to the depressed ones (CInputManager::onKeyboardMod)."""
+        keymap = self.seat_keymap()
+        kb = self._new_keyboard()
+        self._upload_keymap(kb, keymap)
+        self._send(kb, VK_MODIFIERS, struct.pack("<IIII", 0, 0, locked, group))
+        self._send(kb, VK_DESTROY)
+        self._roundtrip()
 
     def key_combo(self, mods: list[str], key: str | None) -> None:
         """Press a combo on this seat.

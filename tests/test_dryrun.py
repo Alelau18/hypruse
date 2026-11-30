@@ -106,7 +106,7 @@ def test_pointer_scroll(dry):
 
 def test_keyboard_type(dry):
     assert plan(srv.keyboard("type", text="hello")) == (
-        "DRY RUN, nothing was delivered: would type 5 characters"
+        "DRY RUN, nothing was delivered: would type 5 characters with sendshortcut"
     )
     assert dry == []
 
@@ -188,6 +188,20 @@ def test_sequence_says_so_in_its_summary(dry):
     assert dry == []
 
 
+def test_a_sequence_rehearses_a_hold_and_its_release(dry):
+    # the real run refuses a click while its down holds the button, and then
+    # releases the hold it made; a rehearsal that held nothing ran both steps
+    steps = [{"op": "pointer", "action": "down", "x": 1, "y": 2},
+             {"op": "pointer", "action": "click", "x": 3, "y": 4}]
+    head = plan(srv.sequence(steps, stop_on_change=False, then="none")).splitlines()[0]
+    assert head.startswith("sequence (DRY RUN, nothing was delivered): stopped after 2/2 "
+                           "steps, step 1 raised: the left button is already held by pointer down")
+    assert head.endswith("; would release the left button a down step held, where the "
+                         "cursor stopped")
+    assert hinput.held_down() is None
+    assert dry == []
+
+
 # --- the guards are the point: a rehearsal that skips them proves nothing ----
 
 
@@ -204,6 +218,20 @@ def test_the_auth_guard_still_refuses(dry, monkeypatch):
     )
     with pytest.raises(trust.TrustError, match="authentication dialog"):
         srv.pointer("click", x=10, y=10)
+
+
+
+@pytest.mark.parametrize("call", [
+    lambda: srv.launch("foot\0rm -rf ~"),
+    lambda: srv.launch("foot\0rm -rf ~", workspace="2"),
+    lambda: srv.hypr("workspace", workspace="3\0x"),
+])
+def test_a_nul_byte_is_refused_in_a_dry_run_as_in_the_real_call(dry, call):
+    # the real call is refused where the request is built (hyprctl._run and
+    # lua_str); the rehearsal stopped before that and showed a plan
+    with pytest.raises(hyprctl.RequestRefused, match="NUL"):
+        call()
+    assert dry == []
 
 
 def test_a_locked_session_still_refuses(dry, monkeypatch):
@@ -263,7 +291,9 @@ def test_a_clipboard_read_still_reads(dry, monkeypatch):
         lambda: hinput.scroll(dy=1),
         lambda: hinput.type_text("x"),
         lambda: hinput.key_combo("ctrl+t"),
+        lambda: hinput.seat_held().__enter__(),
         lambda: hyprctl.dispatch("killactive"),
+        lambda: hyprctl.focus_and_fullscreen("address:0xabc", "1"),
         lambda: clip.write("x"),
     ],
 )

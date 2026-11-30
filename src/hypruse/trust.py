@@ -449,13 +449,16 @@ def guard_pointer(x: float | None, y: float | None, allow_auth: bool = False) ->
                 "only if a human intends a credential action."
             )
         layer = next(
-            (s for s in surfaces if s.get("kind") == "auth" and _surface_covers(s, px, py)),
+            (s for s in surfaces
+             if s.get("kind") in hyprctl.AUTH_LIKE_KINDS and _surface_covers(s, px, py)),
             None,
         )
         if layer is not None:
+            what = ("a system authentication prompt" if layer["kind"] == "auth"
+                    else "a shell panel that can hold an authentication prompt")
             raise TrustError(
-                f"({px:.0f}, {py:.0f}) is covered by {layer['namespace']!r}, a system "
-                "authentication prompt; refusing the click. Pass allow_auth=true only "
+                f"({px:.0f}, {py:.0f}) is covered by {layer['namespace']!r}, {what}; "
+                "refusing the click. Pass allow_auth=true only "
                 "if a human intends this credential action."
             )
 
@@ -562,10 +565,13 @@ def check_click_point(
             and hyprctl.workspace_ref(m.get("specialWorkspace")) is not None
             and _special_fallthrough() != 1
         ):
+            pad = m.get("specialWorkspace") or {}
+            name = pad.get("address") or pad.get("name") or "special"  # 0.57, 0.56
             raise TrustError(
                 f"({x:.0f}, {y:.0f}) is on {m.get('name')}, which has a scratchpad up: the "
-                "click would go to the scratchpad, not to the window; refusing. Hide the "
-                "scratchpad first."
+                "click would go to the scratchpad, not to the window; refusing. Hide it "
+                f"first with hypr(action='toggle_special', workspace='{name}'), or ask the "
+                "human to."
             )
     if scope is None and not auth:
         return
@@ -904,7 +910,9 @@ def guard_keyboard_layer(window_given: bool, allow_auth: bool) -> str:
        a window, and a launcher runs whatever is typed into it. Refused
        wholesale for the same reason as guard_use_bind.
     3. A lock screen's focused control is a credential prompt, so typing
-       into it needs the explicit allow_auth intent.
+       into it needs the explicit allow_auth intent; so does an
+       authentication prompt, or a shell panel that may be one, while the
+       auth guard is on.
 
     Otherwise the keys legitimately drive the layer (typing into a
     launcher after use_bind is the documented flow) and the returned
@@ -913,7 +921,7 @@ def guard_keyboard_layer(window_given: bool, allow_auth: bool) -> str:
     does not count. These refusals cover the kinds hypruse recognizes by
     namespace, which the layer's own client picks; with none of those
     mapped, a layer of a kind not known to take no keyboard (unknown, a
-    panel), at any level, is only noted, under confinement too (V39).
+    widget editor), at any level, is only noted, under confinement too (V39).
     Positive detection: an unreadable layer list yields '', except that
     while the auth guard is on it refuses, since an
     authentication prompt holding the keyboard cannot be ruled out."""
@@ -926,8 +934,8 @@ def guard_keyboard_layer(window_given: bool, allow_auth: bool) -> str:
                 "allow_auth=true only if a human intends a credential entry."
             )
         return ""
-    grabbers = [s for s in surfaces if s.get("kind") in hyprctl.KEYBOARD_GRABBING_KINDS]
-    if not grabbers:
+    grabber = _grabber(surfaces)
+    if grabber is None:
         # V39: a kind is read off the namespace the layer's own client chose,
         # and the layer dump does not say which layer holds the keyboard;
         # Hyprland gives it to a layer that asks for it at any level, so any
@@ -941,11 +949,6 @@ def guard_keyboard_layer(window_given: bool, allow_auth: bool) -> str:
                     "Hyprland does not say which layer has it; if it does, the keys went to "
                     "it, not to " + ("the window" if window_given else "the focused window"))
         return ""
-    # a lock screen outranks an authentication prompt, which outranks a
-    # launcher, when several are somehow mapped
-    grabber = next(
-        (s for kind in ("lock", "auth") for s in grabbers if s["kind"] == kind), grabbers[0]
-    )
     kind, ns = grabber["kind"], grabber["namespace"]
     if window_given:
         raise TrustError(
@@ -966,16 +969,47 @@ def guard_keyboard_layer(window_given: bool, allow_auth: bool) -> str:
             "would feed a credential prompt. Pass allow_auth=true only if a "
             "human intends that credential entry."
         )
-    if kind == "auth" and allow_auth is not True and _auth_guard_on():
+    if kind in hyprctl.AUTH_LIKE_KINDS and allow_auth is not True and _auth_guard_on():
+        subject, verb = (
+            (f"the authentication prompt {ns!r}", "would")
+            if kind == "auth"
+            else (f"the shell panel {ns!r}, which can hold an authentication prompt,", "could")
+        )
         raise TrustError(
-            f"the authentication prompt {ns!r} holds the keyboard: typing now "
-            f"would feed a credential prompt. {_dismiss_advice(kind)} Pass "
+            f"{subject} holds the keyboard: typing now {verb} feed a credential "
+            f"prompt. {_dismiss_advice(kind)} Pass "
             "allow_auth=true only if a human intends that credential entry."
         )
     return (
         f"; NOTE: the {kind} layer {ns!r} holds the keyboard grab, so the "
         "keys went to it, not to the focused window"
     )
+
+
+def _grabber(surfaces: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The mapped layer of a kind that grabs the keyboard and would hold
+    the keys, or None. A lock screen outranks an authentication prompt,
+    then a shell panel that may hold one, then a launcher, when several are
+    somehow mapped."""
+    grabbers = [s for s in surfaces if s.get("kind") in hyprctl.KEYBOARD_GRABBING_KINDS]
+    if not grabbers:
+        return None
+    return next(
+        (s for kind in ("lock", "auth", "panel") for s in grabbers if s["kind"] == kind),
+        grabbers[0],
+    )
+
+
+def keyboard_grabber() -> dict[str, Any] | None:
+    """The layer surface holding the keyboard grab ({"namespace", "kind", ...}),
+    or None when no layer of a grabbing kind is mapped or the list cannot be
+    read. A layer guard_keyboard_layer only notes (an unknown one, a widget
+    editor) is not a grabber: it may take the keys, but nothing says it does,
+    so it is no reason to pick how keys are sent. None on an unreadable list
+    picks sending to the window the guards checked, the safer direction;
+    guard_keyboard_layer has already refused that case under the auth guard."""
+    surfaces = _read_layers()
+    return None if surfaces is None else _grabber(surfaces)
 
 
 def _dismiss_advice(kind: str) -> str:
@@ -987,6 +1021,9 @@ def _dismiss_advice(kind: str) -> str:
         return "Unlock the session first."
     if kind == "auth":
         return "A human has to answer or cancel the authentication prompt first."
+    if kind == "panel":
+        return ("Close the panel first (usually esc); if it is an authentication "
+                "prompt, a human has to answer or cancel it.")
     if kind == "lock-preview":
         return "Click anywhere to dismiss it first."
     if kind == "osk":
@@ -1019,7 +1056,7 @@ def guard_covering_layer(x: float, y: float, allow_auth: bool = False) -> None:
     if s is not None:
         kind = s["kind"]
         # a credential surface is not something to click deliberately
-        tail = "" if kind in ("auth", "lock") else (
+        tail = "" if kind in ("auth", "lock", "panel") else (
             " To click the layer deliberately, use `pointer`."
         )
         raise TrustError(

@@ -17,7 +17,7 @@ compatibility: Linux with a running Hyprland session and the hypruse CLI on PATH
 allowed-tools: Bash(hypruse doctor:*) Bash(hypruse desktop:*) Bash(hypruse screenshot:*) Bash(hypruse zoom:*) Bash(hypruse ui:*) Bash(hypruse marks:*) Bash(hypruse binds:*) Bash(hypruse wait_for:*) Bash(hypruse wait-for:*) Bash(hypruse --help) Read
 metadata:
   author: IlyasKhallouki
-  version: "0.15.2"
+  version: "0.16.1"
   homepage: https://github.com/IlyasKhallouki/hypruse
 ---
 
@@ -49,12 +49,13 @@ they are visible; screenshot when visibility matters.
 | switch workspace; focus, move, close, fullscreen, float a window | `hypruse hypr ...` | IPC, milliseconds, exact, no image |
 | start an app and get its window address | `hypruse launch CMD [--workspace N]` | blocks on the real openwindow event; opens on the agent's own workspace unless told otherwise |
 | click a named control in a GTK/Qt app | `hypruse click_ui NAME --window ADDR` | coordinate comes from the accessibility tree, one call |
+| set a slider, spin button or a field's whole text | `hypruse click_ui NAME --window ADDR --value N` or `--text TEXT` | no pointer and no focus change, in any window, read back |
 | read a form's state, list what is clickable | `hypruse ui --window ADDR [--name N]` | a few hundred exact tokens, no image |
 | see the clickable controls numbered | `hypruse marks --window ADDR`, then `hypruse click_ui --mark N` | numbered screenshot plus legend |
 | look at what the tree cannot name (terminal, canvas, Electron/Chrome without the a11y flag) | `hypruse screenshot --window ADDR`, then `hypruse zoom X Y` | coarse to fine |
 | click, drag or scroll at a point | `hypruse pointer click X Y` | last resort, only after zoom |
 | type text, press an app shortcut | `hypruse keyboard type TEXT --window ADDR`, `hypruse keyboard key ctrl+s --window ADDR` | `--window` aims the keys, in the background on any window but the human's |
-| run a compositor keybind (super+...) | `hypruse binds`, then `hypruse use_bind SUPER+F` | synthetic keys never trigger compositor binds |
+| run a compositor keybind (super+...) | `hypruse binds`, then `hypruse use_bind SUPER+F` | `keyboard` never runs a compositor bind |
 | wait for something to happen | `hypruse wait_for window_open --match firefox` | instead of sleep |
 | click, type, enter as one process | `hypruse sequence '[...]'` | one round-trip; stops on an unexpected structural change |
 
@@ -129,7 +130,7 @@ multi-monitor layouts and fractional scale; never convert by hand from
 | 0 | delivered, or observed | verify the effect |
 | 1 | runtime error, `hypruse: error: ...` on stderr | fix the call or the environment |
 | 2 | usage, `hypruse: usage: ...` | read `hypruse <verb> --help` |
-| 3 | refused by a trust layer, `hypruse: refused: ...` | report the reason; never retry or work around it |
+| 3 | refused by a trust layer, background mode, a mode gate, or an argument hypruse will not send to Hyprland, `hypruse: refused: ...` | report the reason; never retry or work around it |
 | 4 | ran, no result (timeout, no tree, ambiguous name, sequence stopped early) | re-observe, then pick another channel |
 
 ## Safety, every time
@@ -165,7 +166,9 @@ multi-monitor layouts and fractional scale; never convert by hand from
 ## Verb sketch
 
 ```bash
-hypruse hypr workspace 3                   # focus_window ADDR | move_window ADDR WS | close_window ADDR | fullscreen [ADDR] | toggle_floating [ADDR]
+hypruse hypr workspace 3                   # focus_window ADDR | move_window ADDR WS | close_window ADDR | fullscreen [ADDR] | maximize [ADDR] | toggle_floating [ADDR]
+hypruse hypr center_window 0x5f2a         # floating only: place_window ADDR X Y | resize_window ADDR W H | toggle_pin [ADDR]
+hypruse hypr toggle_special term          # show or hide scratchpad special:term; the reply says which
 hypruse launch kitty                       # 0x55a4479a1200 kitty "~" workspace 99, plus a note: an agent workspace
 hypruse launch kitty --workspace 2         # 0x55a4479a1200 kitty "~" workspace 2
 hypruse launch --workspace 2 -- firefox --new-window https://example.org   # the app's own flags go after --
@@ -173,7 +176,7 @@ hypruse ui --window 0x5f2a --name Save     # [0] push button "Save" @1204,88
 hypruse click_ui Save --window 0x5f2a --then ui
 hypruse screenshot --window 0x5f2a         # path, then {"geometry":[x,y,w,h],"scale":1.0,"image":[w,h],...}
 hypruse zoom 1180 840 --window 0x5f2a
-hypruse pointer click 1183 842             # move X Y | down/up [X Y] | drag X Y TO_X TO_Y | scroll DY [DX] --at X Y
+hypruse pointer click 1183 842             # move X Y | drag X Y TO_X TO_Y | scroll DY [DX] --at X Y; down/up only as sequence steps
 hypruse keyboard type "hello" --window 0x5f2a
 hypruse keyboard key ctrl+shift+t --window 0x5f2a
 hypruse use_bind SUPER+RETURN              # combos come from `hypruse binds`
@@ -185,21 +188,31 @@ hypruse sequence '[{"op":"click_ui","name":"Search","window":"0x5f2a"},
 ```
 
 `wait_for` events: window_open, window_close, workspace, title_change,
-layer_open, layer_close, urgent, screencast. Every verb takes `--json` for
-one compact `{"ok":true,"tool":...,"result":...}` line.
+layer_open, layer_close, urgent, screencast, scratchpad, fullscreen,
+monitor_added, monitor_removed, keyboard_layout, config_reload. Every
+verb takes `--json` for one compact `{"ok":true,"tool":...,"result":...}`
+line.
 
 ## When the tree exposes nothing
 
 `ui` answers "exposes no accessibility tree" (exit 4) for terminals, canvas
-apps and Electron/Chrome started without `--force-renderer-accessibility`.
-Fall back to screenshot, zoom, pointer. For web pages prefer a browser tool
-if one is installed; hypruse is for the desktop around the browser.
+apps, and Chrome and Electron apps started before the user switched their
+accessibility on. Fall back to screenshot, zoom, pointer. For web pages
+prefer a browser tool if one is installed; hypruse is for the desktop around
+the browser.
 
 For Chromium, Chrome, their web apps and Obsidian, tell the user the fix
-rather than editing it yourself: add `--force-renderer-accessibility` on its
-own line to `~/.config/chromium-flags.conf` (or `chrome-flags.conf`,
-`brave-flags.conf`, `~/.config/obsidian/user-flags.conf`) and restart the
-app. `hypruse doctor` names the open windows that still have no tree.
+rather than applying it yourself. Chrome needs both
+`--force-renderer-accessibility` on its own line in
+`~/.config/chromium-flags.conf` (or `chrome-flags.conf`, `brave-flags.conf`,
+`~/.config/obsidian/user-flags.conf`) and either the session accessibility
+switch (`hypruse a11y on`) or `ACCESSIBILITY_ENABLED=1` in its environment.
+Either one alone gives no tree. Then the app needs a restart.
+`hypruse a11y on` changes every app in the user's session, so it is their
+call to run. Qt 6 apps pick the switch up while running, with no restart.
+`HYPRUSE_LAUNCH_A11Y=1` in the server's env supplies the environment half
+for apps hypruse launches; Chromium apps still need the flag in their flags
+file. `hypruse doctor` names the open windows that still have no tree.
 
 ## References
 

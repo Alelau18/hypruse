@@ -98,6 +98,9 @@ def desk(monkeypatch):
     monkeypatch.setattr(srv.hyprctl, "dispatch", dispatch)
     monkeypatch.setattr(srv.trust, "remember_seat", lambda: None)
     monkeypatch.setattr(srv.time, "sleep", lambda s: None)
+    # keys on the human's screen through wtype, as for a key the layout lacks
+    monkeypatch.setattr(srv, "_wayland_chords", lambda *a: None)
+    monkeypatch.setattr(srv.hinput, "check_wtype_binds", lambda *a, **k: None)
     return sent
 
 

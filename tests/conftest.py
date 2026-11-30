@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 import hypruse
-from hypruse import a11y, dbuswire, hyprctl, journal, server, session, trust
+from hypruse import a11y, dbuswire, hyprctl, journal, server, session, trust, wire
+from hypruse import input as hinput
 
 # A bare `python -m pytest` can import an installed hypruse (a distro
 # package in site-packages) instead of this checkout, and then every test
@@ -21,7 +22,6 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if not Path(hypruse.__file__).resolve().is_relative_to(_SRC):
     pytest.exit(f"the tests imported hypruse from {hypruse.__file__}, not {_SRC}: run them "
                 "with `uv run pytest` (or PYTHONPATH=src)", returncode=2)
-
 
 @pytest.fixture(autouse=True)
 def no_ambient_journal(monkeypatch):
@@ -44,6 +44,13 @@ def no_ambient_journal(monkeypatch):
     # and a verb switches the content blocks to the plain kind for the rest
     # of the process; the MCP-facing tests must keep seeing the real types
     monkeypatch.setattr(server, "_plain_blocks", False)
+    # a dry `down` rehearses its hold for the dry calls after it; a test that
+    # ran one must not leave the next dry run holding a button
+    monkeypatch.setattr(hinput, "_rehearsed", None)
+    # nor a real one: a test that pressed on a fake pointer and stopped before
+    # its release must not leave the next test refused for a held button
+    for name in ("_held_button", "_down", "_down_at", "_held_mods"):
+        monkeypatch.setattr(hinput, name, None)
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +63,14 @@ def hyprlang_provider(monkeypatch):
     first would decide the wire format for every test after it.
     """
     monkeypatch.setattr(hyprctl, "_provider", hyprctl.HYPRLANG)
+
+
+@pytest.fixture
+def lua_session(monkeypatch):
+    """The config manager is Lua, the only one Hyprland 0.57 has: for a
+    test of keys as they go out there (by name, and to the keyboard focus
+    with no window named), which a hyprland.conf session sends otherwise."""
+    monkeypatch.setattr(hyprctl, "_provider", hyprctl.LUA)
 
 
 @pytest.fixture(autouse=True)
@@ -88,12 +103,27 @@ def foreground_by_default(monkeypatch):
     background tests unset it to get the automatic default.
     """
     monkeypatch.setenv("HYPRUSE_BACKGROUND", "0")
-    # and the documented defaults for the agent's workspaces, whatever the
-    # developer's shell exports
+    # and the documented defaults for the agent's workspaces and the
+    # screenshot transport, whatever the developer's shell exports (a shell
+    # verb also sets HYPRUSE_SCREENSHOT_MODE=file for the rest of the process)
     monkeypatch.delenv("HYPRUSE_AGENT_WORKSPACES", raising=False)
     monkeypatch.delenv("HYPRUSE_AGENT_FILL", raising=False)
     monkeypatch.delenv("HYPRUSE_CONFINE", raising=False)
+    monkeypatch.delenv("HYPRUSE_SCREENSHOT_MODE", raising=False)
 
+
+@pytest.fixture(autouse=True)
+def no_live_hyprland_socket(monkeypatch):
+    """hyprctl finds no Hyprland request socket, unless a test says otherwise,
+    so a request that no test stubbed fails instead of being sent.
+
+    Same rule: the socket is the live compositor, and a test that reached it
+    would run its dispatches on the developer's desktop.
+    """
+    def no_socket():
+        raise hyprctl.HyprctlError("no Hyprland socket in unit tests")
+
+    monkeypatch.setattr(hyprctl, "socket_path", no_socket)
 
 @pytest.fixture(autouse=True)
 def no_live_batch_query(monkeypatch):
@@ -158,3 +188,41 @@ def no_live_instances(monkeypatch):
     the developer's compositor which instances are running.
     """
     monkeypatch.setattr(session, "_hyprctl_instances", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_live_pointer(request, monkeypatch):
+    """No Wayland connection, so no virtual pointer or keyboard, unless the
+    test is a live one.
+
+    Same rule: input._with_pointer opens a virtual pointer on the
+    developer's own display when it has none, and from there a nudge after
+    a warp, a held modifier or a stray click reaches the real cursor and
+    keyboard. A test that needs a pointer sets input._vp to a fake.
+    """
+    if request.node.get_closest_marker("e2e") or request.node.get_closest_marker("background"):
+        return
+
+    def no_display(*_a, **_k):
+        raise wire.WireError("no Wayland display in unit tests")
+
+    monkeypatch.setattr(hinput, "VirtualPointer", no_display)
+    monkeypatch.setattr(hinput, "VirtualKeyboard", no_display)
+
+
+@pytest.fixture(autouse=True)
+def session_switch_untouched(monkeypatch):
+    """The session accessibility switch reads as unknown and cannot be
+    written, and HYPRUSE_LAUNCH_A11Y is off, unless a test says otherwise.
+
+    Same rule: the switch belongs to the developer's own session, and
+    at-spi2-core copies it into their gsettings, so a test that wrote it
+    would change how every browser they start afterwards behaves.
+    """
+    monkeypatch.delenv("HYPRUSE_LAUNCH_A11Y", raising=False)
+
+    def no_write(on):
+        raise AssertionError("a unit test tried to write the session accessibility switch")
+
+    monkeypatch.setattr(a11y, "session_switch", lambda: None)
+    monkeypatch.setattr(a11y, "set_session_switch", no_write)

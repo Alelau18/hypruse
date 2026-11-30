@@ -24,9 +24,10 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+import traceback
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NamedTuple, get_type_hints
+from typing import Any, Literal, NamedTuple, NoReturn, get_args, get_type_hints
 
 from hypruse import (
     __version__,
@@ -45,6 +46,24 @@ from hypruse import clipboard as clip
 from hypruse import input as hinput
 from hypruse import screenshot as shot
 
+# The values each tool accepts, as types: the MCP SDK turns a Literal into a
+# JSON-schema enum, so a client rejects a typo before the tool runs.
+Then = Literal["none", "desktop", "screenshot", "ui"]
+PointerAction = Literal["move", "click", "drag", "scroll", "down", "up"]
+KeyboardAction = Literal["type", "key"]
+HyprAction = Literal[
+    "workspace", "focus_window", "move_window", "close_window", "fullscreen", "maximize",
+    "toggle_floating", "toggle_pin", "place_window", "resize_window", "center_window",
+    "toggle_special",
+]
+ClipboardAction = Literal["read", "write"]
+WaitEvent = Literal[
+    "window_open", "window_close", "workspace", "title_change",
+    "layer_open", "layer_close", "urgent", "screencast",
+    "scratchpad", "fullscreen", "monitor_added", "monitor_removed", "keyboard_layout",
+    "config_reload",
+]
+
 # Claude Code hands a model the first 4096 characters of a server's
 # instructions and drops the rest (measured on 2.x, 2026-11; not documented).
 # Every variant assembled below has to fit, with room left for the note a
@@ -54,11 +73,12 @@ from hypruse import screenshot as shot
 INSTRUCTIONS_LIMIT = 4096
 PROXY_NOTE_ROOM = 850
 
+
 INSTRUCTIONS = """\
 hypruse controls a live Hyprland desktop. Call `desktop` first. Use `hypr`
 and `launch` (IPC, instant and exact) for anything window- or
 workspace-shaped; use `screenshot` with `pointer`/`keyboard` only to see
-and work inside an app's window. Launchers, bars, notification popups and
+and work inside an app's window. Launchers, bars, popups and
 on-screen keyboards are not windows: `desktop` lists them under `layers`.
 A listed layer is one the compositor tracks, not one you can see (it may
 be transparent or, before Hyprland 0.57, unmapped): `screenshot` when
@@ -66,8 +86,8 @@ visibility matters.
 
 Controls: to click a named control, call `click_ui` FIRST. For GTK/Qt apps
 it finds the control in the accessibility tree and clicks it in ONE call:
-no image, no pixel estimate. `ui` lists the controls and their
-current values; `marks` returns a numbered screenshot for
+no image, no pixel estimate; value= or text= sets a slider or field.
+`ui` lists the controls and their current values; `marks` returns a numbered screenshot for
 `click_ui(mark=N)`. Use screenshot + `zoom` + `pointer` when the tree
 exposes nothing (terminals, canvas UIs, Electron/Chrome without a flag).
 
@@ -86,7 +106,7 @@ shortcuts the focused app handles.
 Coordinates: one space everywhere, Hyprland global logical pixels (window
 `at`, cursor, clicks). A screenshot is in pixels: global = geometry[:2] +
 image_pixel / scale, with the `scale` its metadata gives (any downscaling
-included). When `screenshot` returns a file path, read that file.
+included).
 
 Small targets: a point read off a full-screen image is off by tens of
 pixels. Screenshot the window, estimate the point, `zoom` there (about
@@ -99,12 +119,13 @@ selector resolved when the call runs: class:REGEX, title:REGEX
 (case-insensitive search) or pid:N. A selector must match exactly one
 window, or the call refuses with the candidates. Prefer a
 selector for an app that restarts (games, crashed apps): its address
-changes each time.
+changes each time. A refusal says why and what to do instead.
 
 The cursor and keyboard focus are SHARED with the human at the desk:
 finish what you start, and expect every action on their screen to be
 visible. Pass `keyboard(window=...)` so keys never land in the wrong
 window."""
+
 
 BACKGROUND_AUTO = """
 Background mode is automatic. An action on the window the human is in
@@ -118,24 +139,25 @@ it used, and reads a check box, slider or field back; a WARNING means the
 human's focus moved, so stop and say so. Check a press or keys with `ui`.
 The pointer is refused over any window but the human's: use `click_ui`
 there. A hidden window's screenshot can be stale, so read its state with
-`ui`. A refusal says why. `background=false` does it on the human's
+`ui`. `background=false` does it on the human's
 screen and takes it over, so pass it only when the human expects that."""
 
+
 BACKGROUND_GUARANTEE = """
-Background mode is GUARANTEED for this session (HYPRUSE_BACKGROUND=1).
-You work only on windows you opened (with `launch`, and the dialogs those
-apps open), on the agent's own workspaces ({workspaces}): a window the
-human put there is theirs. Nothing you do may move the human's cursor,
-take their focus or switch their workspace. `click_ui` presses controls
-through accessibility; `keyboard` needs window= and types into that
-window. The pointer, workspace switches, focus_window, fullscreen and
-use_bind are refused, and background=false cannot override that. Never
-launch a command that drives the desktop itself. An app already running
-(a browser) opens its window on the human's screen, so it is not yours:
-start a separate instance (its own profile). A WARNING in a result means
-the human's focus moved: stop and tell them. A hidden window's screenshot
-can be stale, so read its state with `ui`. When something cannot be done,
-ask the human."""
+Background mode is GUARANTEED (HYPRUSE_BACKGROUND=1). You work only on
+windows you opened (with `launch`, and their dialogs), on the agent's own
+workspaces ({workspaces}): a window the human put there is theirs.
+Nothing you do may move the human's cursor, take their focus or switch
+their workspace. `click_ui` presses controls through accessibility;
+`keyboard` needs window=. The pointer, hypr workspace, focus_window,
+fullscreen, maximize, toggle_pin, toggle_special, toggle_floating with no
+target, and use_bind are refused, and background=false cannot override
+that. Never launch a command that drives the desktop itself. An app
+already running (a browser) opens on the human's screen, so it is not
+yours: start a separate instance (its own profile). A WARNING in a result
+means the human's focus moved: stop and tell them. Read a hidden window's
+state with `ui`, not a screenshot. If something cannot be done, ask the
+human."""
 
 BACKGROUND_OFF = """
 Background mode is off for this session (HYPRUSE_BACKGROUND=0): every
@@ -151,9 +173,13 @@ def _background_instructions() -> str:
     if mode == bg.OFF:
         return BACKGROUND_OFF
     raw = os.environ.get("HYPRUSE_AGENT_WORKSPACES", "").strip()
+    if len(raw) > 40:  # the list is the owner's; the agent needs its shape, not all of it
+        cut = raw.rfind(",", 0, 41)
+        raw = raw[:cut] + ",..." if cut > 0 else raw[:37] + "..."
     workspaces = f"HYPRUSE_AGENT_WORKSPACES={raw}" if raw else "workspaces 99 down to 90"
     text = BACKGROUND_GUARANTEE if mode == bg.GUARANTEE else BACKGROUND_AUTO
     return text.format(workspaces=workspaces)
+
 
 READONLY_INSTRUCTIONS = """\
 hypruse is attached to a live Hyprland desktop in READ-ONLY MODE: the
@@ -188,25 +214,37 @@ selector resolved when the call runs: class:REGEX, title:REGEX or pid:N
 Coordinates: one space everywhere, Hyprland global logical pixels
 (window `at`, cursor). Screenshots are pixel space: map back with
 global = geometry[:2] + image_pixel / scale, using the metadata's
-`scale` and `image` [w,h] (they already account for any downscaling).
-When screenshot returns a file path instead of an image, read that
-file."""
+`scale` and `image` [w,h] (they already account for any downscaling)."""
+
+FILE_MODE_NOTE = """
+
+Screenshots come back as file paths: read the file to see one."""
+
 
 # Goes first: it overrides everything after it, and the end of a text that
 # runs long is what a client cuts.
 DRYRUN_NOTE = """\
-DRY RUN IS ON for this session (HYPRUSE_DRYRUN). Every acting tool still
-checks its arguments and runs every trust guard, then reports what it
-WOULD have done: nothing reaches the desktop, and the screen will not
-change. Do NOT retry an action because "it did not work". Plan the work
-and report the plan; the human replays it when satisfied.
+DRY RUN IS ON (HYPRUSE_DRYRUN). Every acting tool runs its checks and
+every trust guard, then reports what it WOULD have done: nothing reaches
+the desktop. Do NOT retry because "it did not work"; plan the
+work and report the plan, and the human replays it when satisfied.
 
 """
+
+
+def _image_mode() -> bool:
+    """Captures go out as inline image blocks unless HYPRUSE_SCREENSHOT_MODE
+    is `file`. Claude Code, Claude Desktop and Codex show an MCP image to the
+    model; file mode is for a client that cannot, but can read a file."""
+    return os.environ.get("HYPRUSE_SCREENSHOT_MODE", "").strip().lower() != "file"
+
 
 READONLY = flags.safety_flag("HYPRUSE_READONLY")
 CLIPBOARD = os.environ.get("HYPRUSE_CLIPBOARD", "").lower() in ("1", "true", "yes", "on")
 
 _instructions = READONLY_INSTRUCTIONS if READONLY else INSTRUCTIONS + _background_instructions()
+if not _image_mode():
+    _instructions += FILE_MODE_NOTE
 if journal.dry_run() and not READONLY:  # read-only has nothing to simulate
     _instructions = DRYRUN_NOTE + _instructions
 
@@ -236,6 +274,7 @@ def use_plain_blocks() -> None:
     """Return Block instead of mcp.types objects from here on (the CLI)."""
     global _plain_blocks
     _plain_blocks = True
+
 
 
 def _dump(obj: Any) -> str:
@@ -306,7 +345,8 @@ def _note_clients(clients: Any = None) -> None:
 def _adopt_late_launches(clients: list[Any]) -> None:
     """Record as the agent's a window a timed-out launch opened late: its
     process carries that launch's token (the proof launch itself uses;
-    never its class or its timing)."""
+    never its class or its timing). On one of the agent's workspaces it
+    is calmed as launch calms a window it waited for (background.calm)."""
     owned = trust.owned()
     for c in clients:
         key = hyprctl.window_key(c) if isinstance(c, dict) else None
@@ -314,6 +354,20 @@ def _adopt_late_launches(clients: list[Any]) -> None:
             continue
         if trust.launch_pending(_launch_token_of(c.get("pid"))):
             trust.note_launched(c, c.get("class", ""))
+            _calm_late(c)
+
+
+def _calm_late(client: dict[str, Any]) -> None:
+    """background.calm for a window adopted late, when it is on one of the
+    agent's workspaces and background mode is not off (as launch decides
+    for a window it waited for). Never in a dry run or read-only, where
+    nothing may change on the desktop, and never raising: this runs inside
+    every tool's known-window refresh, `desktop` included."""
+    if journal.dry_run() or flags.safety_flag("HYPRUSE_READONLY"):
+        return
+    with contextlib.suppress(Exception):
+        if bg.mode() != bg.OFF and bg.on_agent_workspace(client):
+            bg.calm(client["address"])
 
 
 def known_clients_state() -> list[str] | None:
@@ -346,18 +400,21 @@ def _learn_client(window: Any) -> None:
         _known_clients.add(key)
 
 
+
 @journal.journaled("observe")
 def desktop() -> dict[str, Any]:
     """Semantic desktop snapshot: monitors (`dpms: off` when asleep: no
     capture of it works until the human wakes it), workspaces, windows
-    (address, class, title, `at` + `size` in global coords, and
-    xwayland/fullscreen/pinned/hidden flags when true), active window, cursor,
+    (address, class, title, `at` + `size` in global coords, monitor,
+    `stable_id`, and where they apply `fullscreen`, `maximized`, `pinned`,
+    `hidden`, `grouped` tabs, `visible: false` when not drawn, `xwayland`,
+    `tags`), active window, cursor,
     and `layers`: launchers (wofi/rofi), bars, notification popups, and
     on-screen keyboards are NOT windows and appear only there, with a
     best-effort `kind` and global geometry you can screenshot by region or
     click into. A listed layer is one the compositor tracks, not one you
-    can see: it may be transparent or, before Hyprland 0.57, unmapped, so screenshot when
-    visibility matters. Call first; act on the addresses it returns."""
+    can see, so screenshot when visibility matters. Call first; act on the
+    addresses it returns."""
     snap = hyprctl.snapshot()
     # every window it lists is one the agent has now seen: a later
     # wait_for(window_open) must wait for a new one, not answer with these.
@@ -369,9 +426,6 @@ def desktop() -> dict[str, Any]:
     trust.remember_seat()
     return snap
 
-
-def _image_mode() -> bool:
-    return os.environ.get("HYPRUSE_SCREENSHOT_MODE", "file") == "image"
 
 
 def _grab_env(
@@ -432,6 +486,7 @@ def _deliver_capture(
     return _package(data, meta)
 
 
+
 @journal.journaled("observe")
 def screenshot(
     window: str = "",
@@ -455,9 +510,9 @@ def screenshot(
     optional deliberate downscale, usually leave unset. `stable=true`
     waits (up to 2s) until two consecutive frames match, so a capture
     right after an action is not taken mid-animation; metadata gains
-    `stable`. Captures are fast JPEG by default; `lossless=true` returns
-    PNG for pixel-exact work. Before clicking a small control, follow with
-    `zoom` at the estimated point."""
+    `stable`. Captures are fast JPEG by default; `lossless=true` asks for
+    PNG (an inline image is still capped at its long-edge limit). Before
+    clicking a small control, follow with `zoom` at the estimated point."""
     safety.touch("screenshot")
     window = _select(window)
     return _deliver_capture(window, region, scale=scale, stable=stable, lossless=lossless)
@@ -722,17 +777,27 @@ def _no_tree_hint(cls: str) -> str:
 
 _UNSURE = ("its accessibility tree cannot tell which window is {addr} (another window of "
            "{cls} could match it, or its accessibility connection is another process's)")
+
+
+# How many elements one `ui` read returns. A window with more ends its page
+# with a note naming the `offset` of the next; before, the 60th element was
+# the last one shown, with nothing to say so.
+UI_PAGE = 60
 _FOREIGN = ("these controls come from another process's accessibility tree, not {cls}'s own: "
             "a frame there carries this window's title, and that process chose where each "
             "control is")
 
 
+
 def _ui_read(
-    window: str = "", name: str = "", actionable: bool = True, handles: bool = False
+    window: str = "", name: str = "", actionable: bool = True, handles: bool = False,
+    offset: int = 0,
 ) -> list[Any] | str:
     """Shared body of the `ui` tool: a window's accessible elements with
     global click points and current values, or a fall-back-to-vision
-    message. Reused by `then='ui'` fusion and click-by-name resolution."""
+    message. Reused by `then='ui'` fusion and click-by-name resolution.
+    `offset` counts elements in walk order, before the window-rect filter
+    below, so the pages of one tree neither overlap nor skip."""
     client = _resolve_window(window)
     title = client.get("title", "")
     cls = client.get("class", "the window")
@@ -753,15 +818,19 @@ def _ui_read(
         # (foreign), or the app's own but its windows look alike
         foreign = exact is None and not _root_owned(bus, client, app)
         frame = exact or frame
+        # one element past the page says whether another page follows
         elements, truncated = a11y.find_elements(
-            bus, frame[0], frame[1], name=name, actionable=actionable, owner=owner
+            bus, frame[0], frame[1], name=name, actionable=actionable, owner=owner,
+            max_results=offset + UI_PAGE + 1,
         )
     except a11y.A11yError as exc:
         return f"accessibility read failed: {exc}; use screenshot + zoom instead"
+    more = len(elements) > offset + UI_PAGE
+    page = elements[offset:offset + UI_PAGE]
     ax, ay = client["at"]
     aw, ah = client["size"]
     out = []
-    for e in elements:
+    for e in page:
         ex, ey, ew, eh = e["extent"]
         x, y = ax + ex + ew // 2, ay + ey + eh // 2
         # the window rect is authoritative: a point outside it belongs to a
@@ -790,10 +859,22 @@ def _ui_read(
     # a name filter reads the same elements, so it is no way past the cut
     cut = (f"it stopped after reading {a11y.WALK_BUDGET} elements of a large tree, so "
            f"{'a match' if name else 'more controls'} may lie beyond them")
+    nxt = f"call ui again with offset={offset + UI_PAGE}"
+    # the page is counted before the window-rect filter, so a page can list
+    # fewer than it spans, or none: say why, or the next page reads as the end
+    dropped = len(page) - len(out)
+    outside = "lie outside the window (scrolled out of view, or never laid out)"
     if not out:
         what = f"matching {name!r}" if name else "actionable"
-        tail = f" ({cut})" if truncated else ""
-        return f"no {what} elements in {cls}{tail}{_no_tree_hint(cls)}"
+        where = f" from offset {offset}" if offset else ""
+        tail = (f": all {dropped} elements there ({offset} to {offset + dropped - 1}) {outside}"
+                if dropped else "")
+        tail += f" ({cut})" if truncated else ""
+        if more:
+            tail += (f"; more follow and may still have controls, {nxt}" if dropped
+                     else f"; more follow, {nxt}")
+        return f"no {what} elements in {cls}{where}{tail}{_no_tree_hint(cls)}"
+    left_out = f", {dropped} of them left out because they {outside}" if dropped else ""
     if exact is None and not handles and foreign:
         out.append({"note": _FOREIGN.format(cls=cls) + "; click_ui refuses them"})
     elif exact is None and not handles:
@@ -801,11 +882,20 @@ def _ui_read(
                             + _UNSURE.format(addr=client["address"], cls=cls)})
     if truncated and not handles:
         out.append({"note": cut})
+    if more and not handles:
+        out.append({"note": f"showing elements {offset} to {offset + len(page) - 1}"
+                            f"{left_out}; more follow, {nxt}"})
+    elif dropped and not handles:
+        out.append({"note": f"elements {offset} to {offset + len(page) - 1}"
+                            f"{left_out}"})
     return out
 
 
+
 @journal.journaled("observe")
-def ui(window: str = "", name: str = "", actionable: bool = True) -> list[Any] | str:
+def ui(
+    window: str = "", name: str = "", actionable: bool = True, offset: int = 0
+) -> list[Any] | str:
     """Read a window's accessibility tree (AT-SPI) and return its elements
     with GLOBAL click points, so you can target a control by NAME with no
     screenshot and no pixel guessing. `window` is an address or selector
@@ -818,7 +908,9 @@ def ui(window: str = "", name: str = "", actionable: bool = True) -> list[Any] |
     Returns [{role, name, x, y, clickable}] where x,y is the click point:
     focus the window, then click it with `pointer` (the window must be
     visible to receive the click, and focusing can move it, so read again
-    after focusing), or do both in one call with `click_ui`.
+    after focusing), or do both in one call with `click_ui`. At most 60
+    elements per call: when more follow, a last note gives the `offset`
+    that reads the next 60.
     Controls that carry a CURRENT VALUE also
     report it: `value` (text typed into an entry, or a slider/spinner
     number), `percent` for a slider's position, `checked` for a box or
@@ -827,9 +919,11 @@ def ui(window: str = "", name: str = "", actionable: bool = True) -> list[Any] |
     rendered value matters. Not every app exposes a tree (terminals, and
     Electron/Chrome without --force-renderer-accessibility, expose little
     or nothing); when it does not, fall back to screenshot + zoom."""
+    if offset < 0:
+        raise ValueError(f"offset {offset}: it counts elements from 0")
     safety.touch("ui")
     window = _select(window)
-    view = _with_hidden_note(window, _ui_read(window, name, actionable))
+    view = _with_hidden_note(window, _ui_read(window, name, actionable, offset=offset))
     trust.remember_seat()  # a fresh read re-arms the strict seat guard
     return view
 
@@ -939,6 +1033,7 @@ def restore_marks(state: Any) -> None:
 _MARKS_TTL_S = 600.0
 
 
+
 @journal.journaled("observe")
 def marks(window: str = "", name: str = "") -> list[Any] | str:
     """Set-of-Marks capture: a screenshot of the window WITH its accessible
@@ -1006,7 +1101,7 @@ def marks(window: str = "", name: str = "") -> list[Any] | str:
     return [*_package(marked, meta), legend_text]
 
 
-_OBSERVE_MODES = ("none", "desktop", "screenshot", "ui")
+_OBSERVE_MODES: tuple[str, ...] = get_args(Then)
 
 
 def _quiet_clients() -> list[dict[str, Any]]:
@@ -1014,6 +1109,7 @@ def _quiet_clients() -> list[dict[str, Any]]:
         return hyprctl.query("clients")
     except Exception:
         return []
+
 
 
 def _acted(msg: str, then: str, window: str = "", fallback: bool = True) -> list[Any] | str:
@@ -1099,12 +1195,15 @@ def _require_finite(**values: Any) -> None:
         raise ValueError(f"{', '.join(bad)} must be a finite number")
 
 
+
 def _check_then(then: str) -> None:
     """Refuse an unknown `then` before acting: found only when observing,
     it raised after the click had already landed, and read as a failure."""
     _unseen.set("")  # a note from an earlier call does not belong to this one
     if then not in _OBSERVE_MODES:
-        raise ValueError(f"unknown then {then!r}: {'|'.join(_OBSERVE_MODES)}")
+        raise ValueError(
+            f"unknown then {then!r}: {'|'.join(_OBSERVE_MODES)}; nothing was done"
+        )
 
 
 # Every dry-run result opens with this, so an agent reading its own tool
@@ -1186,18 +1285,7 @@ def _pointer_policy(
         bg.refuse("the pointer moves the human's real cursor", _POINTER_INSTEAD)
 
 
-_POINTER_ACTIONS = ("move", "click", "down", "up", "drag", "scroll")
-
-
-def _release_and_sync() -> None:
-    """The shutdown path's release: let go of a held button, then tell a
-    CLI verb run beside us. One cleanup, because cleanups run last in first
-    out: registered as two, the sync ran before the release and the state
-    file kept a hold that was gone. Only after a release this server made:
-    holding nothing, it must not erase a hold a shell `pointer down` beside
-    it recorded (as the sequence's release does)."""
-    if hinput.release_held():
-        _sync_cli_hold()
+_POINTER_ACTIONS = get_args(PointerAction)
 
 
 def _point_checks(x: float | None, y: float | None, button: str, what: str,
@@ -1219,52 +1307,26 @@ def _point_checks(x: float | None, y: float | None, button: str, what: str,
     return run
 
 
-def _release_refused(x: float | None, ending_hold: bool) -> str:
+def _release_refused(x: float | None) -> str:
     """What hinput.button_up does instead of a release its check refuses."""
     if x is not None:
         return "cancelled: released back where the cursor was"
-    if not ending_hold:
-        return "nothing was released"
     at = hinput.held_at()
     if at is None:
         return "released where the cursor is: where it was pressed is not known"
     return f"cancelled: released back where it was pressed, at ({at[0]:.0f}, {at[1]:.0f})"
 
 
-def _sync_cli_hold() -> None:
-    """Tell the CLI's state file about a hold this server made or ended. A
-    shell verb run beside the server reads its hold from there: without
-    this, a `pointer down` from the shell would be allowed over the
-    server's hold, and `hypruse stop` would release a button the server
-    already let go, or miss one it holds. The CLI's own verbs write the
-    file themselves."""
-    if _plain_blocks:
-        return
-    from hypruse import cli_state
-
-    with contextlib.suppress(Exception):
-        # one write: a verb reading between two would adopt the hold without
-        # where it was pressed
-        cli_state.set_flags_in_file({"held_button": hinput.held_button(),
-                                     "held_at": hinput.held_at()})
-
-
-@contextlib.contextmanager
-def _hold_synced() -> Iterator[None]:
-    """Tell the CLI state about a hold the input inside made or ended, also
-    when it raises after the button moved: a refused release still lets go
-    (hinput.button_up), and a press that fails can leave its hold on record."""
-    before = hinput.held_button(), hinput.held_at()
-    try:
-        yield
-    finally:
-        if (hinput.held_button(), hinput.held_at()) != before:
-            _sync_cli_hold()
+def _pacing(duration_ms: float | None, steps: int | None) -> str:
+    """A drag's pacing for its plan, when the caller set one."""
+    parts = ([f"over {duration_ms:g} ms"] if duration_ms is not None else []) + (
+        [f"in {steps} steps"] if steps is not None else [])
+    return f" {' '.join(parts)}" if parts else ""
 
 
 @journal.journaled("act")
 def pointer(
-    action: str,
+    action: PointerAction,
     x: float | None = None,
     y: float | None = None,
     button: str = "left",
@@ -1273,54 +1335,55 @@ def pointer(
     scroll_dy: float = 0,
     scroll_dx: float = 0,
     double: bool = False,
-    duration_ms: float = hinput.DRAG_DURATION_MS,
-    steps: int = hinput.DRAG_STEPS,
+    triple: bool = False,
+    mods: str = "",
+    duration_ms: float | None = None,
+    steps: int | None = None,
     hold_ms: float = 0,
-    then: str = "none",
+    then: Then = "none",
     allow_auth: bool = False,
     background: bool | None = None,
 ) -> list[Any] | str:
     """Mouse in global coordinates. action='move' (x,y) | 'click' (optional
-    x,y first; button left/right/middle; double=true; `hold_ms` up to
-    10000 keeps the button down that long before releasing) | 'down' /
-    'up' (press, or release, `button` and leave it there; optional x,y
-    first: down, move, screenshot, up is a drag you pace yourself, and a
-    move while a button is down is guarded like a drag; an up refused
-    right before its release lets go away from the refused point, a bare
-    up of the held button where it was pressed) | 'drag' (x,y →
-    to_x,to_y holding button, over `duration_ms` (default 200, max 5000)
-    in `steps` moves (default 12, max 100); slow it down for an app that
-    samples the mouse per frame) | 'scroll' (scroll_dy notches, positive =
-    content down; optional x,y first). Every cursor move is a warp plus a
-    tiny real motion, so games under XWayland or Wine see hover and drags.
-    `then` appends the result to this call so you skip a round-trip:
-    'desktop' a fresh snapshot, 'screenshot' a stable capture, 'ui' the
-    focused window's elements with current values, 'none' (default)
-    nothing. `allow_auth=true` overrides the refusal to click over a
-    system authentication dialog. The pointer is
-    the human's own cursor, so it never runs in the background: it is
-    refused where the input would land on a window other than the one the
-    human is in (press controls there with click_ui), unless
-    `background=false`."""
+    x,y first; button left/right/middle; double=true or triple=true;
+    `hold_ms` up to 10000 keeps the button down that long before
+    releasing, not with double or triple) | 'down' (press `button` and keep
+    it held, optional x,y first) then 'up' (release it, optional x,y first):
+    down, move, screenshot, up is a drag you pace yourself, and a move while
+    a button is down is guarded like a drag; an up refused right before its
+    release lets go away from the refused point, a bare up where it was
+    pressed. While a button is held, a drag, a hold_ms click, a second down
+    or a click of that button is refused | 'drag' (x,y → to_x,to_y holding
+    button; `duration_ms` (max 5000) and `steps` (max 100) slow it down for
+    an app that samples the mouse per frame; the reply cannot tell whether
+    the app took the drop, so check it) | 'scroll' (scroll_dy notches,
+    positive = content down; optional x,y first). `mods` holds keys through
+    a click, drag or scroll: ctrl, shift, alt or super, joined with +. Every
+    cursor move is a warp plus a tiny real motion, so games see hover and
+    drags. `allow_auth=true` overrides the refusal to
+    click over a system authentication dialog. The pointer is the human's
+    own cursor, so it never runs in the background: it is refused where the
+    input would land on a window other than the one the human is in (press
+    controls there with click_ui), unless `background=false`."""
+    _check_then(then)
     safety.touch(f"pointer:{action}")
     _require_finite(x=x, y=y, to_x=to_x, to_y=to_y, scroll_dy=scroll_dy, scroll_dx=scroll_dx,
                     duration_ms=duration_ms, hold_ms=hold_ms)
     # the cursor goes to the whole pixel: the guards check that one, not a
     # point 0.4 px outside the window or the dialog they would refuse
     x, y, to_x, to_y = (None if v is None else int(round(v)) for v in (x, y, to_x, to_y))
-    _check_then(then)
     _note_clients()  # what wait_for(window_open) counts as already there
-    # releasing the button hypruse holds, where the cursor is, ends a press
-    # that was allowed when it was made: refusing it before anything happens
-    # (the human moved, the session locked) would strand the button down.
-    # The pointer guard still runs right before that release, and a refusal
-    # releases it back where it was pressed instead (hinput.button_up). An
-    # `up` elsewhere is a move first and is guarded like one.
-    ending_hold = (action == "up" and x is None and y is None
-                   and hinput.held_button() is not None and hinput.held_button() == button)
-    if not ending_hold:
+    # an up with no point ends a hold hypruse made, where the cursor already
+    # is: a press that was allowed when it was made, so refusing its release
+    # before anything happens (the human moved, the session locked) would
+    # strand the button down. The pointer guard still runs right before
+    # that release, and a refusal releases it back where it was pressed
+    # instead (hinput.button_up). An up elsewhere is a move first and is
+    # guarded like one.
+    ending = action == "up" and x is None and y is None
+    if not ending:
         trust.guard_seat()
-    if action in _POINTER_ACTIONS and not ending_hold:  # else the ValueError below
+    if action in _POINTER_ACTIONS and not ending:  # else the ValueError below
         _pointer_policy(action, x, y, to_x, to_y, background)
     # HYPRUSE_DRYRUN runs every check below and then delivers nothing, so
     # `plan` describes what each branch was about to do. The guards stay
@@ -1330,14 +1393,17 @@ def pointer(
     plan = ""
     note = ""
     # a move with a button held down is a drag, and delivers like one
-    holding = hinput.held_button() if action == "move" else None
-    if (action != "move" or holding) and not ending_hold:
+    holding = hinput.held_down() if action == "move" else None
+    if (action != "move" or holding) and not ending:
         # a locked session routes every event to its credential prompt, so
         # no window can receive this (a bare click can legitimately AIM at
         # the prompt, so window_given=False: note on allow_auth, else
         # refuse); a move only shifts the cursor. A lock DOMINATES the
         # layer note below: when locked, the input never reached any layer.
         note = trust.guard_session_lock(False, allow_auth)
+    held_mods = hinput.check_mods(mods, action, button, scroll_dy, scroll_dx)
+    keys = f"{hinput.mods_label(held_mods)}+" if held_mods else ""
+    after = f"; {hinput.mods_label(held_mods)} held through it" if held_mods else ""
     # The input layer's own argument checks run HERE, not only inside the
     # hinput calls below, because a dry run stops before those and a
     # rehearsal that accepts a call the real run rejects is worse than no
@@ -1362,65 +1428,79 @@ def pointer(
     elif action == "click":
         hinput.check_button(button)
         hinput.check_xy(x, y)
-        hinput.check_hold(hold_ms, double)
-        if hold_ms:
-            hinput.check_down(button)
+        count = hinput.check_clicks(double, triple)
+        hinput.check_hold(hold_ms, double, triple)
+        # a plain click of another button leaves a hold as it is; a click of
+        # the held button, or a long click of any, would end it
+        hinput.check_free(None if hold_ms else button)
         trust.guard_pointer(x, y, allow_auth)  # None x/y = click at current cursor
         if button == "middle":
             _guard_middle_paste_at([(x, y)], allow_auth)
         note = note or _layer_note(x, y)
-        plan = f"{'double-' if double else ''}click {button} at {_at(x, y)}"
+        kind = {1: "", 2: "double-", 3: "triple-"}[count]
+        plan = f"{keys}{kind}click {button} at {_at(x, y)}"
         if hold_ms:
             plan += f", holding it {hold_ms:g} ms"
         if not dry:
-            with _hold_synced():  # its release lets go of a `down` of that button too
-                hinput.click(x, y, button=button, double=double, hold_ms=hold_ms,
-                             precheck=_point_checks(x, y, button, "the click", allow_auth))
-    elif action in ("down", "up"):
-        # the same guards as a click: a press or a release is input
-        # delivered at a point, and `down` is half of a click there
-        if action == "down":
-            hinput.check_down(button)
-        else:
-            hinput.check_button(button)
+            hinput.click(x, y, button=button, double=double, triple=triple, hold_ms=hold_ms,
+                         mods=held_mods,
+                         precheck=_point_checks(x, y, button, "the click", allow_auth))
+    elif action == "down":
+        # the same guards as a click: a press is input delivered at a
+        # point, and half of a click there
+        hinput.check_button(button)
         hinput.check_xy(x, y)
-        if not ending_hold:
-            trust.guard_pointer(x, y, allow_auth)  # None x/y = at the current cursor
-            note = note or _layer_note(x, y)
-        if button == "middle" and not ending_hold:  # a press or a release can paste
-            # (an up ending the hold is checked at its delivery only, where a
-            # refusal lets it go somewhere safe instead of leaving it down)
+        hinput.check_free()
+        trust.guard_pointer(x, y, allow_auth)  # None x/y = press at current cursor
+        note = note or _layer_note(x, y)
+        if button == "middle":  # the press can paste
             _guard_middle_paste_at([(x, y)], allow_auth)
-        plan = f"{'press' if action == 'down' else 'release'} {button} at {_at(x, y)}"
-        if action == "down":
-            plan += " and keep it held until pointer action='up'"
-        if not dry and action == "down":
-            with _hold_synced():
-                hinput.button_down(x, y, button=button,
-                                   precheck=_point_checks(x, y, button, "the press", allow_auth))
-        elif not dry:
+        plan = f"press and hold {button} at {_at(x, y)}"
+        after = (f"; the {button} button stays held until action='up', or until "
+                 "this hypruse process ends")
+        if dry:  # the rehearsal holds it too, so what follows refuses alike
+            hinput.rehearse_down(button)
+        else:
+            hinput.button_down(x, y, button=button,
+                               precheck=_point_checks(x, y, button, "the press", allow_auth))
+    elif action == "up":
+        hinput.check_xy(x, y)
+        released_button = hinput.held_down() or button
+        if not ending:  # the drop point is a target like any other
+            trust.guard_pointer(x, y, allow_auth)
+            note = note or _layer_note(x, y)
+            if released_button == "middle":  # the release can paste
+                # (an up ending the hold is checked at its delivery only,
+                # where a refusal lets it go somewhere safe instead)
+                _guard_middle_paste_at([(x, y)], allow_auth)
+        plan = f"release the held button at {_at(x, y)}"
+        if dry and hinput.rehearse_up() is None:
+            return _acted(f"{_DRY} release nothing: no button is held by pointer down", then)
+        if not dry:
             # a release is the drop of a caller-paced drag (down, moves, up),
-            # checked again right before it lands, the up ending the hold too
-            with _hold_synced():
-                hinput.button_up(x, y, button=button, precheck=_point_checks(
-                    x, y, button, f"the release ({_release_refused(x, ending_hold)})",
-                    allow_auth))
+            # checked again right before it lands
+            released = hinput.button_up(x, y, precheck=_point_checks(
+                x, y, released_button, f"the release ({_release_refused(x)})", allow_auth))
+            if released is None:
+                return _acted("up: no button is held by pointer down, so nothing was "
+                              "moved or released", then)
+            after = f"; released the {released} button"
     elif action == "drag":
         if None in (x, y, to_x, to_y):
             raise ValueError("drag needs x, y, to_x, to_y")
-        hinput.check_down(button)  # one tracked hold at a time
+        hinput.check_button(button)
+        hinput.check_free()  # one tracked hold at a time
         hinput.check_drag(duration_ms, steps)
         trust.guard_pointer(x, y, allow_auth)
         trust.guard_pointer(to_x, to_y, allow_auth)  # the drag ends elsewhere; guard that too
         if button == "middle":  # pressed at the start, released at the end: either can paste
             _guard_middle_paste_at([(x, y), (to_x, to_y)], allow_auth)
         note = note or _layer_note(x, y)
-        plan = f"drag {button} from {_at(x, y)} to {_at(to_x, to_y)}"
-        if (duration_ms, steps) != (hinput.DRAG_DURATION_MS, hinput.DRAG_STEPS):
-            plan += f" over {duration_ms:g} ms in {steps} steps"
+        plan = (f"{keys}drag {button} from {_at(x, y)} to {_at(to_x, to_y)}"
+                f"{_pacing(duration_ms, steps)}")
         if not dry:
             hinput.drag(x, y, to_x, to_y, button=button,  # type: ignore[arg-type]
-                        duration_ms=duration_ms, steps=steps,
+                        duration_ms=duration_ms, steps=steps, mods=held_mods,
                         press_check=_point_checks(x, y, button, "the press", allow_auth),
                         drop_check=_point_checks(
                             to_x, to_y, button,
@@ -1431,68 +1511,102 @@ def pointer(
         hinput.check_xy(x, y)
         trust.guard_pointer(x, y, allow_auth)  # None x/y = scroll at current cursor
         note = note or _layer_note(x, y)
-        plan = f"scroll dy={scroll_dy:g} dx={scroll_dx:g} at {_at(x, y)}"
+        plan = f"{keys}scroll dy={scroll_dy:g} dx={scroll_dx:g} at {_at(x, y)}"
         if not dry:
-            hinput.scroll(dy=scroll_dy, dx=scroll_dx, x=x, y=y,
+            hinput.scroll(dy=scroll_dy, dx=scroll_dx, x=x, y=y, mods=held_mods,
                           precheck=_at_delivery("the pointer guard", "the scroll", lambda: (
                               trust.guard_pointer(x, y, allow_auth))))
     else:
         raise ValueError(f"unknown action {action!r}: {'|'.join(_POINTER_ACTIONS)}")
     if dry:
         return _acted(f"{_DRY} {plan}{note}", then)
-    # where this call left the cursor (a cancelled drop: back at the start),
-    # and the window under it, which a click or follow_mouse focuses
-    points = [(x, y)] if x is not None and y is not None else []
+    seat = ""
+    if not ending:
+        # where this call left the cursor (a cancelled drop: back at the
+        # start), and the window under it, which a click or follow_mouse
+        # focuses. A release that ends a hold moves neither the cursor nor
+        # the focus, so the seat is still the baseline from before the hold,
+        # plus whatever the human did meanwhile: re-baselining here would
+        # hide that takeover from the next action's guard
+        points = [(x, y)] if x is not None and y is not None else []
+        if action == "drag":
+            points.append((to_x, to_y))
+        seat = trust.remember_seat_after(points=points, under_cursor=True)  # type: ignore[arg-type]
+    still = hinput.held_down()
+    tail = (f"; the {still} button is held down until pointer action='up'"
+            if still and action not in ("down", "up") else "")
+    note = after + tail + note + seat
+    pos = hyprctl.cursor_pos()
     if action == "drag":
-        points.append((to_x, to_y))
-    seat = trust.remember_seat_after(points=points, under_cursor=True)  # type: ignore[arg-type]
-    held = hinput.held_button()
-    tail = f"; the {held} button is held down until pointer action='up'" if held else ""
-    return _acted(f"{action} ok; cursor now at {hyprctl.cursor_pos()}{tail}{note}{seat}", then)
+        # the press, the path and the release were sent, but only the app
+        # knows whether it took the drop: "drag ok" is what hyprmasq's
+        # benchmark recorded for 8 Firefox drags that moved nothing
+        return _acted(
+            f"drag sent, not verified: {button} pressed at {_at(x, y)}, moved to "
+            f"{_at(to_x, to_y)} and released; cursor now at {pos}; hypruse cannot see "
+            f"whether the app took the drop, so check it with then='screenshot' or "
+            f"'ui'{note}",
+            then,
+        )
+    return _acted(f"{action} ok; cursor now at {pos}{note}", then)
 
+
+def _refuse_while_held(what: str) -> None:
+    """Refuse a call that moves the cursor, or what is under it, while a
+    `pointer down` holds a button: Hyprland warps the cursor into a window
+    it focuses (its focus action and switchToWindow), and a cursor that
+    moves with the button held drags what the button holds. The hold lasts
+    across calls, so this runs before anything is dispatched, and a dry run
+    refuses the same."""
+    held = hinput.held_down()
+    if held:
+        raise hinput.InputError(
+            f"the {held} button is held by pointer down, and {what}, which would drag "
+            "what the button holds; end the hold with pointer(action='up') first"
+        )
 
 @journal.journaled("act")
 def keyboard(
-    action: str,
+    action: KeyboardAction,
     text: str = "",
     keys: str = "",
     window: str = "",
-    then: str = "none",
+    then: Then = "none",
     allow_auth: bool = False,
     background: bool | None = None,
 ) -> list[Any] | str:
-    """Keyboard to an app. action='type' (text, unicode-safe) |
-    'key' (keys combo: 'ctrl+shift+t', 'esc', 'F5'; aliases
-    enter/esc/tab/backspace/pgup/pgdn/arrows, else XKB keysyms). Pass
-    `window` (an address or selector) so keystrokes land in the intended
-    app rather than whatever currently holds focus. The window the human
-    is in is focused and typed into on their screen. Any other window gets
-    the keys in the background, with the human's focus left alone: text
-    goes into its text field through the accessibility interface, or key
-    by key through Hyprland's sendshortcut (a character the keyboard layout
-    has no key for is refused on that path). Keys sent that way, and key
-    combos, go to the control the app itself has focused, which is not the
-    field text went into through accessibility: focus a field first with
-    click_ui. Without `window`, keys go to
-    the focused window. `background` true or false forces one way. This
-    drives shortcuts the focused application handles
-    (ctrl+t, ctrl+l). It does NOT trigger Hyprland's own keybinds
-    (super+...): those go through `use_bind`, and workspace/window actions
-    through `hypr`. `then` ('desktop'|'screenshot'|'ui'|'none') appends the
-    result to this call. `allow_auth=true` overrides the refusal to type
-    into a system authentication dialog, or into a password field the
-    accessibility tree shows (a key that types a character or pastes counts
-    as typing; in the background always, on the human's window only under
+    """Keyboard to an app. action='type' (text, unicode-safe except into
+    an XWayland window, which gets only the characters the first keyboard
+    layout has keys for) | 'key' (keys combo: 'ctrl+shift+t', 'esc',
+    'F5'; aliases enter/esc/tab/backspace/pgup/pgdn/arrows, else XKB
+    keysym names). Pass `window` (an address or selector) so keys land in
+    the intended app; without it they go to the focused window. The window
+    the human is in is focused and typed into on their screen. Any other
+    window gets the keys in the background, the human's focus left alone:
+    text goes into its text field through the accessibility interface, or
+    key by key through Hyprland's sendshortcut. Keys sent that way, and key
+    combos, go to the control the app itself has focused, which may not be
+    that field: focus a field first with click_ui. Refused in the
+    background: a character the keyboard layout has no key for, a keyboard
+    not on its first layout, an XWayland window, and no `window`. On the
+    human's screen an XWayland window has the same layout limits, and a
+    Wayland window gets what the layout lacks through wtype, refused when a
+    Hyprland bind would catch one of its keycodes. `background` true or
+    false forces one way. Hyprland's own keybinds go through `use_bind`.
+    `allow_auth=true` overrides the refusal to type into a system
+    authentication dialog, or into a password field the accessibility tree
+    shows (a key that types a character or pastes counts as typing; in the
+    background always, on the human's window only under
     HYPRUSE_AUTH_GUARD=strict), only when a human intends that credential
     entry."""
-    safety.touch(f"keyboard:{action}")
     _check_then(then)
+    safety.touch(f"keyboard:{action}")
     window = _select(window)
     _note_clients()  # what wait_for(window_open) counts as already there
     # validate EVERY argument before any side effect: focusing the target
     # below is a visible seat change, and a call that goes on to raise
     # must not have moved the human's focus on its way out
-    if action not in ("type", "key"):
+    if action not in get_args(KeyboardAction):
         raise ValueError(f"unknown action {action!r}: type|key")
     if action == "type" and not text:
         raise ValueError("type needs text")
@@ -1504,10 +1618,12 @@ def keyboard(
         # must not have made; it is also what a dry run has to raise
         hinput.parse_combo(keys)
     addr_str = _addr(window) if window else ""  # validate the address format first
+    target_client = None
     if window:
         target_client = _resolve_window(window)
         if bg.decide(target_client["address"] == _active_address(), background):
             return _keyboard_in_background(target_client, action, text, keys, then, allow_auth)
+        _refuse_while_held("focusing the window for the keys warps the cursor into it")
     elif bg.decide(True, background):
         bg.refuse("keyboard needs window= on one of the agent's workspaces to type there")
     # HYPRUSE_STRICT guards the human's seat against input aimed at what
@@ -1521,9 +1637,8 @@ def keyboard(
     # scope), else report it. A lock DOMINATES a mere layer, so its note
     # (allow_auth path, windowless, unconfined) stands alone rather than
     # being joined by a keyboard-grab note about a launcher behind it.
-    note = trust.guard_session_lock(bool(window), allow_auth)
-    if not note:
-        note = trust.guard_keyboard_layer(bool(window), allow_auth)
+    locked = trust.guard_session_lock(bool(window), allow_auth)
+    note = locked or trust.guard_keyboard_layer(bool(window), allow_auth)
     # resolve the window keystrokes will land in, for the confinement and
     # auth guards, but only when a guard is active (it costs a query). When
     # no window= is given we best-effort the focused one; a bare key (esc,
@@ -1547,26 +1662,135 @@ def keyboard(
                 _refuse_password(_census(target, every_field=bool(moves_focus)),
                                  target.get("class", "the window"), moves_focus, allow_auth)
     into = f" into {window}" if window else ""
+    # wtype types through a keymap of its own, where each new character
+    # takes the next keycode from 9 up. An XWayland app reads those keycodes
+    # on the seat's real layout instead ("Hello" arrived as "1223"), and
+    # Hyprland matches its binds on the real layout too, where 9 is Escape:
+    # wtype's F5 ran an Escape bind, and ctrl+shift+t a CTRL+SHIFT+Escape one
+    # instead of reaching the app. So the window the human is in gets every
+    # key mapped on the real layout and sent with sendshortcut, which hands
+    # keys to the app past the bind manager, all mapped before the first is
+    # sent. An XWayland window gets nothing else: a character the layout
+    # lacks refuses without half-typing. A Wayland window reads wtype's
+    # keymap as it is, so wtype stays the way in for what the layout lacks.
+    # Not while the session is locked or a layer that grabs the keyboard is
+    # mapped: that reads wtype's keymap, and sendshortcut would aim past it
+    # at the window. A layer that is only noted (an unknown namespace, a
+    # widget editor) grabs nothing, so it does not send the keys to wtype.
+    keyed = target if trust.guards_window_input() else (target_client or _active_client())
+    chords = None  # a bare modifier tap stays with wtype: it sends no key
+    xwayland = bool(keyed is not None and keyed.get("xwayland"))
+    if (not locked and keyed is not None
+            and (action == "type" or hinput.parse_combo(keys)[1] is not None)
+            and trust.keyboard_grabber() is None):
+        layout = hyprctl.active_layout()
+        kmap = keymap.for_layout(*layout)
+        if xwayland:
+            name = keyed.get("class") or keyed["address"]
+            why = f"{name} is an XWayland window, which reads keys on that layout"
+            chords = _layout_chords(action, text, keys, kmap, layout, _cannot, why)
+            _refuse_other_layout(_cannot)
+        else:
+            chords = _wayland_chords(action, text, keys, kmap, layout)
+    how = ""
+    if chords is not None:
+        how = " with sendshortcut (an XWayland window)" if xwayland else " with sendshortcut"
+    else:
+        # wtype's keycodes reach Hyprland's binds: refuse before the dry run
+        # and before the focus change, when a bind waits on one of them
+        hinput.check_wtype_binds(action, text, keys, label=_key_label(keys))
     # focusing the target is itself a visible change to the seat, so the
     # dry run stops short of it, not just short of the keystrokes
     if journal.dry_run():
         plan = f"type {len(text)} characters" if action == "type" else f"press {_key_label(keys)}"
-        return _acted(f"{_DRY} {plan}{into}{note}", then)
+        return _acted(f"{_DRY} {plan}{into}{how}{note}", then)
     if window:
         hyprctl.dispatch("focuswindow", addr_str)
         time.sleep(0.05)  # let keyboard focus settle before typing into it
         what = f"the {len(text)} characters" if action == "type" else "the keys"
-        _focus_landed(target_client["address"], what)
+        _focus_landed(target_client["address"], what)  # type: ignore[index]
     # the window the keys went to, or (no window=) the focused one, and a
     # dialog either opens: a change to anything else is not the keys' doing
     caused = {"warped": [target_client]} if window else {"focused": True}
-    if action == "type":
+    if chords is not None:
+        # make sure the window is still the focused one: between two
+        # XWayland windows Hyprland delivers to the focused one, and a
+        # Wayland window's keys go to the keyboard focus with no window
+        # named, so that Hyprland moves no focus (an open menu keeps it).
+        # Not on a hyprland.conf session, where Hyprland 0.56 refuses a
+        # sendshortcut with no window: there the focused window is named,
+        # and Actions::pass sets the keyboard focus on the surface that
+        # already has it, which does nothing. The seat is held from that
+        # check to the last key, as for wtype's.
+        with hinput.seat_held():
+            if _active_address() != keyed["address"]:  # type: ignore[index]
+                after = " after focusing it" if window else ""
+                raise trust.TrustError(f"{keyed['address']} does not have keyboard focus"  # type: ignore[index]
+                                       f"{after}, so no key was sent")
+            _send_chords(chords, keyed["address"],  # type: ignore[index]
+                         named=xwayland or _hyprlang_keys(), focused=True)
+    elif action == "type":
         hinput.type_text(text)
-        seat = trust.remember_seat_after(**caused)
-        return _acted(f"typed {len(text)} characters{into}{note}{seat}", then)
-    hinput.key_combo(keys)
+    else:
+        hinput.key_combo(keys)
+    note += _give_locks_back()
     seat = trust.remember_seat_after(**caused)
-    return _acted(f"pressed {_key_label(keys)}{into}{note}{seat}", then)
+    if action == "type":
+        return _acted(f"typed {len(text)} characters{into}{how}{note}{seat}", then)
+    return _acted(f"pressed {_key_label(keys)}{into}{how}{note}{seat}", then)
+
+def _give_locks_back() -> str:
+    """After keys on the human's screen, hand the focused app the real Num
+    Lock, Caps Lock and layout again: sendshortcut and wtype's keyboard
+    both leave it reading them as off (hinput.restore_locks). Returns a
+    note for the reply when that could not be done."""
+    try:
+        hinput.restore_locks()
+    except hinput.WireError as exc:
+        return ("; the app may read Num Lock and Caps Lock as off until a modifier press "
+                f"or a focus change, since hypruse could not hand it the lock state back ({exc})")
+    return ""
+
+
+class _NoKey(Exception):
+    """A key the layout has no key for, on a path that has another way in."""
+
+
+def _no_key(what: str) -> NoReturn:
+    raise _NoKey(what)
+
+
+def _wayland_chords(
+    action: str, text: str, keys: str, kmap: keymap.Keymap, layout: tuple[str, str, str]
+) -> list[tuple[str, str]] | None:
+    """The sendshortcut chords for a Wayland window on the human's screen,
+    or None when wtype has to type it: a character or key the first layout
+    has no key for, or a session on another layout, where Hyprland would
+    find a key name on the layout in use while the app reads the first."""
+    try:
+        chords = _layout_chords(action, text, keys, kmap, layout, _no_key, strict=True)
+        _refuse_other_layout(_no_key)
+    except _NoKey:
+        return None
+    return chords
+
+
+def _cannot(what: str) -> NoReturn:
+    """Refuse keys for an XWayland window on the human's screen that would
+    not arrive as themselves. The layout stops them, not the call, so this
+    is a refusal like the background's (TrustError: exit 3, journaled as
+    refused), and it offers no background: that maps keys the same way."""
+    raise trust.TrustError(f"{what}, so no key was sent: ask the human")
+
+
+def _cannot_anywhere(what: str) -> NoReturn:
+    """bg.refuse for keys an XWayland window cannot get in the background,
+    without its advice to pass background=false: on the human's screen an
+    XWayland window's keys are mapped the same way, and refused the same."""
+    raise trust.TrustError(
+        f"{what}, so it cannot be done in the background, nor on the human's screen, where "
+        "an XWayland window gets its keys mapped the same way: ask the human")
+
 
 
 @journal.journaled("act")
@@ -1577,43 +1801,57 @@ def click_ui(
     index: int = -1,
     button: str = "left",
     double: bool = False,
-    then: str = "none",
+    then: Then = "none",
     allow_auth: bool = False,
     background: bool | None = None,
+    value: float | None = None,
+    text: str | None = None,
 ) -> list[Any] | str:
     """Click a control by its accessible NAME, or by a `mark` number from
-    the last `marks` capture, in ONE call: the control comes from the
-    accessibility tree, so no screenshot and no pixel estimation is spent.
-    On the window the human is in, the window is focused and the click
-    goes through the real pointer (visible cursor, same panic-kill
-    guarantees). On any other window it runs in the background: the
-    control's accessibility action presses it (a text field gets the app's
-    own focus), the human's cursor and focus stay put, and the result reads
-    the control back; a control with no action is refused there. When no
+    the last `marks` capture, in ONE call, from the accessibility tree: no
+    screenshot and no pixel estimate. On the window the human is in, the
+    window is focused and the real pointer clicks (visible cursor). On any
+    other window it runs in the background: the control's accessibility
+    action presses it (a text field gets the app's own focus), the human's
+    cursor and focus stay put, and the result reads the control back.
+    Refused in the background: a control with no action, and a right,
+    middle or double click. `background` true or false forces one way
+    (false takes over the human's screen).
+    Pass exactly one of `name` (matched against `window`'s controls, exact
+    accessible name preferred, substring otherwise) or `mark`. When no
     control matches, a name also finds an element in another role that has
     an action (a web app's list row); if its action only focuses it, the
-    result says so and whether the app reports it focused, which does not
-    show what a key sent next will do: check with `ui`.
-    `background` true or false forces one way (false takes over the human's
-    screen). Pass exactly one of
-    `name` (matched against `window`'s controls, exact accessible name
-    preferred, substring otherwise) or `mark`. An ambiguous name returns
-    the candidates instead of guessing: disambiguate with `index` (0-based
-    into that list) or a more specific name. Falls back with a note when
-    the app exposes no tree (use screenshot + zoom + pointer then). A
-    control from another process's accessibility tree (one whose frame
-    only carries this window's title) is refused: that process chose
-    where it is.
-    `then` ('desktop'|'screenshot'|'ui'|'none') appends the result;
-    'ui' shows the click's effect on the controls in the same call.
+    result says so: check with `ui` what a key would do. An ambiguous name
+    returns the candidates: pick one with `index` (0-based into that list)
+    or a more specific name. Falls back with a note when the app exposes no
+    tree (then screenshot + zoom + pointer). A control from another
+    process's accessibility tree is refused.
     `allow_auth=true` overrides the refusal to click a system
-    authentication dialog."""
-    safety.touch("click_ui")
+    authentication dialog.
+    `value` or `text` SETS the control instead of clicking it, in any
+    window, through its accessibility interface: no pointer, no focus
+    change. `value` moves a slider or spin button, in the control's own
+    units (the `value` that `ui` reports, not `percent`); a value outside
+    its range is refused. `text` replaces a text field's whole contents
+    (keyboard types at the caret instead); a password field needs
+    `allow_auth=true`. The result reads the control back, and says so when
+    the app holds something else."""
     _check_then(then)
+    safety.touch("click_ui")
     window = _select(window)
     _note_clients()  # what wait_for(window_open) counts as already there
     if bool(name) == bool(mark):
         raise ValueError("pass exactly one of `name` or `mark`")
+    setting = value is not None or text is not None
+    if setting:
+        # every argument is checked before the control is looked up
+        if value is not None and text is not None:
+            raise ValueError("pass value or text, not both")
+        if button != "left" or double:
+            raise ValueError("value and text set a control; button and double are for a click")
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int | float)
+                                  or not math.isfinite(value)):
+            raise ValueError(f"value must be a finite number, not {value!r}")
     if mark:
         if not _last_marks or mark not in _last_marks["items"]:
             known = sorted(_last_marks.get("items", {}))
@@ -1681,12 +1919,25 @@ def click_ui(
         raise trust.TrustError(
             f"{desc}: " + _FOREIGN.format(cls=client.get("class", "the window"))
             + "; refusing to click it. Use screenshot and pointer to click what you can see.")
+    if setting:
+        # a set needs no pointer and no focus in any window, so the human's
+        # window and a background one take the same path; decide() is asked
+        # only so that the guarantee still refuses background=false
+        human = client["address"] == _active_address()
+        bg.decide(True, background)
+        if human:  # their window: what they may have just changed there
+            trust.guard_seat()
+        return _set_control(client, control, desc, value, text, then, allow_auth, human)
     if bg.decide(client["address"] == _active_address(), background):
         if button != "left" or double:
             # the accessibility action is the control's primary one
             kind = "double click" if double else f"{button} click"
             bg.refuse(f"a {kind} has no accessibility action, only a left click does")
         return _click_in_background(client, control, desc, then, allow_auth)
+    # a click is a press, and the focus dispatch below warps the cursor into
+    # the window: while a `pointer down` holds a button, the warp would drag
+    # what it holds before the click itself was refused
+    hinput.check_free()
     trust.guard_seat()  # the human's seat: foreground only, as in keyboard
     trust.guard_client(client)  # confinement
     trust.guard_auth_client(client, allow_auth)
@@ -1727,9 +1978,8 @@ def click_ui(
         trust.guard_covering_layer(x, y, allow_auth)
         trust.check_click_point(now, x, y, allow_auth, focused=True)
 
-    with _hold_synced():
-        hinput.click(x, y, button=button, double=double,
-                     precheck=_at_delivery("the click-point check", "the click", at_the_point))
+    hinput.click(x, y, button=button, double=double,
+                 precheck=_at_delivery("the click-point check", "the click", at_the_point))
     # the window it focused and clicked, and a dialog the click opened
     seat = trust.remember_seat_after(points=[(x, y)], warped=[now], under_cursor=True)
     # observe the CLICKED window, not whatever holds focus after the click
@@ -1881,7 +2131,9 @@ def _key_types_text(mods: list[str], key: str | None) -> bool:
     held = set(mods)
     if key in _PASTE_KEYS and "ctrl" in held and held <= {"ctrl", "shift"}:
         return True
-    if key in ("Insert", "XF86Paste") and held <= {"shift"} and (held or key == "XF86Paste"):
+    # in any case, as Hyprland finds a key name
+    paste = key.lower() if key.lower() in ("insert", "xf86paste") else ""
+    if paste and held <= {"shift"} and (held or paste == "xf86paste"):
         return True
     if held - {"shift", "altgr"}:
         return False
@@ -1896,6 +2148,113 @@ def _key_label(keys: str) -> str:
 
 # Hyprland's modifier names for sendshortcut, from input.MODS' wtype names
 _HYPR_MODS = {"ctrl": "CTRL", "shift": "SHIFT", "alt": "ALT", "logo": "SUPER", "altgr": "MOD5"}
+
+
+def _layout_chords(
+    action: str, text: str, keys: str, kmap: keymap.Keymap, layout: tuple[str, str, str],
+    refuse: Callable[[str], NoReturn], why: str = "", strict: bool = False,
+) -> list[tuple[str, str]]:
+    """Every sendshortcut chord for `text` or the `keys` combo, mapped on
+    `layout`, all of them before any is sent: a character the layout has no
+    key for refuses (`why` says why keys are the way in) without half-typing.
+    A key name the layout does not place goes to Hyprland as it is, which
+    finds it or refuses it, unless `strict`, where it refuses here. On a
+    hyprland.conf session every key the layout places goes by keycode."""
+    if action == "type":
+        chords = []
+        for i, ch in enumerate(text, start=1):
+            chord = kmap.chord(ch)
+            if chord is None:  # by position: typed text never goes into a result
+                because = f", and {why}" if why else ""
+                refuse(f"character {i} of the text has no key on the {layout[0]} "
+                       f"keyboard layout{because}")
+            chords.append(chord)
+        return _for_session(chords, kmap)
+    mods, key = hinput.parse_combo(keys)
+    if key is None:
+        refuse("a bare modifier tap cannot be sent to one window")
+    names = [_HYPR_MODS.get(m, m.upper()) for m in mods]
+    if len(key) == 1:  # a character key: its base key on this layout
+        chord = kmap.chord(key)
+        if chord is None:
+            refuse(f"the key has no key on the {layout[0]} keyboard layout")
+    else:  # a keysym name: a shifted one ("plus") goes through its character
+        chord = kmap.chord_for_key(key)
+        if chord is None and strict:
+            # Hyprland finds a key only among the layout's own; forwarding
+            # the name would fail later as "the window may have closed".
+            # The name stays out of the message: a key can type a character
+            refuse(f"that key name is not a key on the {layout[0]} keyboard layout")
+    if chord is not None:
+        names += chord[0].split()
+        key = chord[1]
+    return _for_session([(" ".join(dict.fromkeys(names)), key)], kmap)
+
+
+def _hyprlang_keys() -> bool:
+    """Whether keys go to a hyprland.conf session, whose sendshortcut is
+    Hyprland 0.56's legacy one (DispatcherTranslator.cpp): it refuses a key
+    with no window named as "invalid args", and looks a key name up on the
+    keyboard's whole state, locks included, so with Caps Lock on a letter
+    is "key not found"."""
+    return hyprctl.provider() == hyprctl.HYPRLANG
+
+
+def _for_session(chords: list[tuple[str, str]], kmap: keymap.Keymap) -> list[tuple[str, str]]:
+    """The chords as this session's sendshortcut finds them: on a
+    hyprland.conf session each key by its keycode, so that no name is
+    looked up there (_hyprlang_keys)."""
+    if not _hyprlang_keys():
+        return chords
+    return [(mods, kmap.by_code(key)) for mods, key in chords]
+
+
+def _refuse_other_layout(refuse: Callable[[str], NoReturn]) -> None:
+    """sendshortcut finds a key on the layout in use but the app reads it on
+    the first one, so on any other layout other characters would arrive."""
+    group, groups = hyprctl.layout_group()
+    if group != 0:
+        refuse(
+            f"the keyboard is on layout {group + 1} of {groups}, and Hyprland's sendshortcut "
+            "finds a key on the layout in use but the app reads it on the first one, so "
+            "other characters would arrive; switch to the first layout"
+        )
+
+
+def _send_chords(chords: list[tuple[str, str]], addr: str, named: bool = True,
+                 focused: bool = False) -> None:
+    """Send the chords to `addr` with sendshortcut, a batch at a time, saying
+    how many landed when Hyprland stops confirming them, or when the
+    keyboard leaves its first layout between two batches (the keys left
+    would be read as other characters). Not `named`, the keys go to the
+    keyboard focus, which the caller made sure is `addr`. `focused`: keys
+    on the human's screen, which stop between two batches when the focus
+    has left `addr`; the seat lock holds back hypruse's own calls, not the
+    human, and the keys left would go to a window no guard checked."""
+    for start in range(0, len(chords), hyprctl.KEYS_PER_BATCH):
+        if start and hyprctl.layout_group()[0] != 0:
+            raise hyprctl.HyprctlError(
+                f"sent {start} of {len(chords)} keys to {addr}, then the keyboard switched "
+                "away from its first layout; switch back and send the rest")
+        if start and focused and str(_active_address() or "").lower() != addr.lower():
+            raise trust.TrustError(
+                f"sent {start} of {len(chords)} keys to {addr}, then the focus moved to "
+                f"{_active_address() or 'no window'}; the rest was not sent")
+        try:
+            hyprctl.send_shortcuts(chords[start:start + hyprctl.KEYS_PER_BATCH],
+                                   addr if named else "")
+        except hyprctl.KeysUnconfirmed as exc:  # say how much landed, so a retry does not repeat it
+            # (never Hyprland's own message: it names the key, a typed character)
+            sent = start + exc.confirmed
+            if exc.unsure:
+                raise hyprctl.HyprctlError(
+                    f"sent {sent} of {len(chords)} keys to {addr}; Hyprland did not "
+                    f"confirm the next {exc.unsure}, so some of them may have arrived too. Read "
+                    "the window with ui before sending the rest") from None
+            raise hyprctl.HyprctlError(
+                f"sent {sent} of {len(chords)} keys to {addr}, then Hyprland refused a "
+                "key (the window may have closed)") from None
+
 
 
 def _keyboard_in_background(
@@ -1949,41 +2308,18 @@ def _keyboard_in_background(
             why = f"{cls} does not say which of its {len(fields)} text fields has its focus"
         else:
             why = f"{cls} has no accessibility text field to put it in"
-        chords = []
-        for i, ch in enumerate(text, start=1):
-            chord = kmap.chord(ch)
-            if chord is None:  # by position: typed text never goes into a result
-                bg.refuse(f"character {i} of the text has no key on the {layout[0]} "
-                          f"keyboard layout, and {why}")
-            chords.append(chord)
     else:
+        why = ""
         mods, key = hinput.parse_combo(keys)
-        if key is None:
-            bg.refuse("a bare modifier tap cannot be sent to one window")
         if _key_types_text(mods, key):  # the same field decision as typed text
             _refuse_password(_census(client, every_field=False), cls, "", allow_auth)
-        names = [_HYPR_MODS.get(m, m.upper()) for m in mods]
-        if len(key) == 1:  # a character key: its base key on this layout
-            chord = kmap.chord(key)
-            if chord is None:
-                bg.refuse(f"the key has no key on the {layout[0]} keyboard layout")
-        else:  # a keysym name: a shifted one ("plus") goes through its character
-            chord = kmap.chord_for_key(key)
-            if chord is None and kmap.loaded:
-                # Hyprland finds a key only among the layout's own; forwarding
-                # the name would fail later as "the window may have closed"
-                bg.refuse(f"that key name is not a key on the {layout[0]} keyboard layout")
-        if chord is not None:
-            names += chord[0].split()
-            key = chord[1]
-        chords = [(" ".join(dict.fromkeys(names)), key)]
-    group, groups = hyprctl.layout_group()
-    if group != 0:
-        bg.refuse(
-            f"the keyboard is on layout {group + 1} of {groups}, and Hyprland's sendshortcut "
-            "finds a key on the layout in use but the app reads it on the first one, so "
-            "other characters would arrive; switch to the first layout"
-        )
+    # what an XWayland window cannot get here it cannot get on the human's
+    # screen either, so its refusal does not send the caller there; a bare
+    # modifier tap is the exception, which goes through wtype there
+    bare = action == "key" and hinput.parse_combo(keys)[1] is None
+    refuse = _cannot_anywhere if client.get("xwayland") and not bare else bg.refuse
+    chords = _layout_chords(action, text, keys, kmap, layout, refuse, why, strict=kmap.loaded)
+    _refuse_other_layout(refuse)
     if client.get("xwayland"):
         bg.refuse(f"{cls} is an XWayland window, and Hyprland sends background keys between "
                   "two XWayland windows to the focused one instead")
@@ -1991,20 +2327,7 @@ def _keyboard_in_background(
     if journal.dry_run():
         return _acted(f"{_DRY} send {what} to {addr} with sendshortcut", then, window=addr)
     seat = _seat_now()
-    for sent, (mods_, key_) in enumerate(chords):
-        if sent and len(chords) > 1 and hyprctl.layout_group()[0] != 0:
-            # the human switched layout mid-text: the keys left would be
-            # read as other characters
-            raise hyprctl.HyprctlError(
-                f"sent {sent} of {len(chords)} keys to {addr}, then the keyboard switched "
-                "away from its first layout; switch back and send the rest")
-        try:
-            hyprctl.send_shortcut(mods_, key_, addr)
-        except hyprctl.HyprctlError:  # say how much landed, so a retry does not repeat it
-            # (not Hyprland's own message: it names the key, a typed character)
-            raise hyprctl.HyprctlError(
-                f"sent {sent} of {len(chords)} keys to {addr}, then Hyprland refused a key "
-                "(the window may have closed)") from None
+    _send_chords(chords, addr)
     untouched, warning = _seat_report(seat)
     paren = " (the human's focus untouched)" if untouched else ""
     # keys land on whatever control the app has focused, which in a hidden
@@ -2095,6 +2418,131 @@ def _click_in_background(
     return _acted(msg + warning, then, window=client["address"], fallback=False)
 
 
+def _set_control(
+    client: dict[str, Any],
+    control: dict[str, Any],
+    desc: str,
+    value: float | None,
+    text: str | None,
+    then: str,
+    allow_auth: bool,
+    human: bool = False,
+) -> list[Any] | str:
+    """click_ui with value= or text=: the control set through its
+    accessibility interface, then read back. The reads that can refuse come
+    before the dry run, so a rehearsal refuses what the real run would.
+    `human`: the window is the one the human is in, whose seat baseline the
+    set moves on (a dialog it opens is its doing)."""
+    trust.guard_client(client)  # confinement (the agent's workspaces under the guarantee)
+    trust.guard_auth_client(client, allow_auth)
+    trust.guard_session_lock(True, allow_auth)
+    addr, cls = client["address"], client.get("class", "")
+    if control.get("_unsure"):
+        raise trust.TrustError(_UNSURE.format(addr=addr, cls=cls)
+                               + ", and the change could land in the other window; nothing "
+                               "was set")
+    svc, path = control.get("_svc"), control.get("_path")
+    if not isinstance(svc, str) or not isinstance(path, str):
+        raise trust.TrustError("this control was not resolved through the accessibility tree; "
+                               "nothing was set")
+    bus = a11y.connect()
+    # its connection must be the window's own app: a control restored from
+    # marks carries a (service, path) from an earlier walk
+    _guard_owned(bus, client, svc, f"{desc} in {cls}")
+    if value is not None:
+        span = a11y.value_reading(bus, svc, path)
+        if span is None:
+            raise ValueError(f"{desc} has no accessibility value to set (it is not a slider or "
+                             "spin button, or its toolkit does not expose one); nothing was set")
+        low, high = span["min"], span["max"]
+        if high > low and not low <= value <= high:
+            raise ValueError(f"{value:g} is outside the range of {desc} ({low:g} to {high:g}); "
+                             "nothing was set")
+        if journal.dry_run():
+            return _acted(f"{_DRY} set {desc} from {span['value']:g} to {value:g} through its "
+                          f"accessibility value in {cls}", then, window=addr)
+        seat = _seat_now()
+        if not a11y.set_value(bus, svc, path, value):
+            raise a11y.A11yError(f"{cls} refused the value for {desc}; nothing was set")
+        time.sleep(0.05)  # let the app apply it before reading back
+        head = f"set {desc} to {value:g} through its accessibility value"
+        seen = _value_read_back(span, value, a11y.value_reading(bus, svc, path))
+    else:
+        text = text or ""  # the caller passed one of the two
+        if a11y.value_reading(bus, svc, path) is not None:
+            # a spin button parses its text only when it commits it (Enter,
+            # or losing focus), so new text could read back while the
+            # number it holds stays the old one
+            raise ValueError(f"{desc} holds a number: set it with value=, not text; nothing "
+                             "was set")
+        role = a11y.text_field_role(bus, svc, path)
+        if role is None:
+            raise ValueError(f"{desc} has no editable text to replace; click_ui it, then type "
+                             "with keyboard; nothing was set")
+        secret = role == a11y.PASSWORD_ROLE  # never read, only set with consent
+        if secret and allow_auth is not True:
+            raise trust.TrustError(
+                f"{desc} in {cls} is a password field; refusing to set it. "
+                "Pass allow_auth=true only if a human intends this credential entry.")
+        if journal.dry_run():
+            return _acted(f"{_DRY} replace the text of {desc} with {len(text)} characters "
+                          f"through its accessibility text in {cls}", then, window=addr)
+        seat = _seat_now()
+        before = "" if secret else a11y.text_of(bus, svc, path)
+        if not a11y.set_text(bus, svc, path, text):
+            # a refusal and a reply that could not be read look alike here,
+            # and the app may have taken the text either way
+            raise a11y.A11yError(f"{cls} did not confirm the text for {desc}, so it may or may "
+                                 "not have been set; read it with ui")
+        time.sleep(0.05)
+        head = (f"replaced the text of {desc} with {len(text)} characters through its "
+                "accessibility text")
+        seen = ("not read back" if secret
+                else _text_read_back(before, a11y.text_of(bus, svc, path), text))
+    untouched, warning = _seat_report(seat)
+    paren = "no pointer, the human's focus untouched" if untouched else "no pointer"
+    msg = f"{head} ({paren}) in {cls}; {seen}"
+    if not any(c.get("address") == addr for c in hyprctl.query("clients")):
+        msg += "; the window closed"
+    if human:  # what the set did on the human's screen is its own, for HYPRUSE_STRICT
+        warning += trust.remember_seat_after(windows=[client], focused=True)
+    return _acted(msg + warning, then, window=addr, fallback=False)
+
+
+def _reading(span: dict[str, float]) -> str:
+    pct = span.get("percent")
+    return f"{span['value']:g}" + (f" ({pct}%)" if pct is not None else "")
+
+
+def _value_read_back(
+    before: dict[str, float], asked: float, after: dict[str, float] | None
+) -> str:
+    """What a slider or spin button holds after a set. The app's own answer
+    to the write proves nothing (the ATK bridge reports success whatever
+    the widget did), and the app can hold another number than the one
+    given (a spin button rounds to its digits, a slider to its steps)."""
+    if after is None:
+        return "not read back (the app no longer reports a value)"
+    now = after["value"]
+    if math.isclose(now, asked, rel_tol=1e-9, abs_tol=1e-9):
+        return f"now: {_reading(after)}"
+    if math.isclose(now, before["value"], rel_tol=1e-9, abs_tol=1e-9):
+        return f"no change seen: it still reads {_reading(after)}"
+    return (f"now: {_reading(after)}, not the {asked:g} asked for (the app rounds or limits "
+            "it to its own steps)")
+
+
+def _text_read_back(before: str, after: str, text: str) -> str:
+    """What a field holds after its text was replaced, without the text
+    itself: the journal keeps every result line, and text is only ever
+    recorded as a length plus a digest. `ui` shows the value."""
+    if after == text:
+        return f"the field now holds the given text ({len(after)} characters)"
+    if after == before:
+        return "no change seen"
+    return f"the field holds other text than given ({len(after)} characters)"
+
+
 def _press_read_back(bus: a11y.Bus, client: dict[str, Any], svc: str, path: str,
                      focus_only: bool, is_text: bool, before: dict[str, Any]) -> str:
     """What a background press did, as the tail of its result."""
@@ -2147,6 +2595,7 @@ def _seat_report(before: tuple[Any, Any] | None) -> tuple[bool, str]:
                    "a window")
 
 
+
 def _focus_on_activate(address: str = "") -> int | None:
     """Hyprland's effective focus_on_activate for a window, or None when it
     cannot be read. The effective value is the window rule's, else the
@@ -2155,23 +2604,26 @@ def _focus_on_activate(address: str = "") -> int | None:
     it, so a false from it means "no rule" and the option decides. Reading
     it as "off" bypassed the refusal on a desktop with the option on, and a
     background GTK 3 field focus switched the human's workspace. A rule
-    turning it on still reads 1, so getprop may only raise the answer. A
-    rule turning it off reads the same as no rule, so such a window is
-    judged by the option: this fails toward refusing, never toward a
-    workspace switch."""
-    try:
-        reply = hyprctl.query("getoption misc:focus_on_activate")
-        value = reply.get("int", reply.get("bool")) if isinstance(reply, dict) else None
-        option = int(value) if isinstance(value, int | bool) else None
-    except Exception:
-        option = None
-    if address and option != 1:
+    turning it on still reads 1, so getprop may raise the answer; a false
+    counts only on a window hypruse turned it off on (background.calm tags
+    it). A rule of the human's turning it off reads the same as no rule,
+    so such a window is judged by the option: this fails toward refusing,
+    never toward a workspace switch."""
+    if address:
         with contextlib.suppress(Exception):
             reply = hyprctl.query(f"getprop address:{address} focus_on_activate")
             value = reply.get("focus_on_activate") if isinstance(reply, dict) else None
-            if isinstance(value, int | bool) and int(value):
-                return 1  # a rule turns it on for this window
-    return option
+            if isinstance(value, int | bool):
+                if int(value):
+                    return 1  # a rule turns it on for this window
+                if bg.calmed(_client_by_address(address) or {}):
+                    return 0
+    try:
+        reply = hyprctl.query("getoption misc:focus_on_activate")
+    except Exception:
+        return None
+    value = reply.get("int", reply.get("bool")) if isinstance(reply, dict) else None
+    return int(value) if isinstance(value, int | bool) else None
 
 
 _ADDR = re.compile(r"^0x[0-9a-fA-F]+$")
@@ -2211,6 +2663,7 @@ def _workspace(name: str) -> str:
             f"{name!r} is not a workspace: {''.join(bad)!r} cannot appear in one. "
             "Use a number, a name, or special:name."
         )
+    hyprctl.refuse_argument(name)  # in a dry run too, which never reaches hyprctl
     return name
 
 
@@ -2261,50 +2714,326 @@ _HYPR_PLANS = {
     "move_window": "move {target} to workspace {workspace}",
     "close_window": "ask {target} to close",
     "fullscreen": "toggle fullscreen on {target_or_active}",
+    "maximize": "toggle maximize on {target_or_active}",
     "toggle_floating": "toggle floating on {target_or_active}",
+    "toggle_pin": "toggle pin on {target_or_active}",
+    "place_window": "move {target} to ({x}, {y})",
+    "resize_window": "resize {target} to {width}x{height}",
+    "center_window": "center {target} at ({x}, {y})",
+    "toggle_special": "show or hide special:{special}",
 }
 
 
 _HYPR_TAKES_VIEW = {
     "workspace": "switching the workspace changes what the human sees",
     "focus_window": "focusing a window takes the human's keyboard focus",
-    "fullscreen": "fullscreen works on the focused window, so it takes the human's focus first",
+    "fullscreen": "fullscreen with no target toggles the human's focused window, and on a "
+                  "hyprlang config it takes their focus to toggle a named one",
+    "maximize": "maximize with no target toggles the human's focused window, and on a "
+                "hyprlang config it takes their focus to toggle a named one",
+    "toggle_pin": "Hyprland moves a pinned window to the workspace on screen and shows it on "
+                  "every workspace there, in the human's sight",
+    "toggle_special": "a scratchpad shows over, or hides from, the human's screen",
+}
+
+# The actions refused while a `pointer down` holds a button (_refuse_while_held)
+_HYPR_MOVES_CURSOR = {
+    "workspace": "switching the workspace changes what is under the cursor",
+    "focus_window": "focusing a window warps the cursor into it",
+    "fullscreen": "toggling fullscreen changes what is under the cursor",
+    "maximize": "toggling maximize changes what is under the cursor",
+    "toggle_special": "showing or hiding a scratchpad changes what is under the cursor",
+}
+
+# Whom each action acts on: one named window (a target is required), the
+# focused window unless a target is given, or no window at all.
+_HYPR_NEEDS_TARGET = frozenset({
+    "focus_window", "move_window", "close_window", "place_window", "resize_window",
+    "center_window",
+})
+_HYPR_ACTIVE_DEFAULT = frozenset({"fullscreen", "maximize", "toggle_floating", "toggle_pin"})
+_HYPR_NO_WINDOW = frozenset({"workspace", "toggle_special"})
+
+# why each _HYPR_NO_WINDOW action refuses a target, and what to pass instead
+_HYPR_NO_TARGET = {
+    "workspace": "workspace takes no target: it switches to workspace='{workspace}'. To go "
+                 "to a window, use hypr(action='focus_window', target=...)",
+    "toggle_special": "toggle_special takes no target: it shows or hides the scratchpad "
+                      "named by workspace='{workspace}' on the focused monitor; leave "
+                      "target out",
 }
 
 
+def _hypr_target_problem(action: str, target: Any, workspace: str) -> str | None:
+    """Why hypr refuses this target whatever the desktop looks like, or None:
+    a target on an action that acts on no window. Dropped without a word, it
+    left the agent believing it had acted on that window when Hyprland acted
+    on none. `workspace` is the stripped argument."""
+    if target and action in _HYPR_NO_WINDOW:
+        return _HYPR_NO_TARGET[action].format(workspace=workspace or "<name>")
+    return None
+
+
+# Hyprland pins, moves, resizes and centers only a floating window that is
+# not fullscreen (pinWindow, move, resize and center in its ConfigActions).
+# Checking that here, before the dispatch, keeps a dry run refusing what the
+# real call would, and keeps the reply from claiming a change Hyprland
+# declined.
+_HYPR_FLOATING_ONLY = frozenset({"toggle_pin", "place_window", "resize_window", "center_window"})
+
+# the numbers each geometry action takes, and only it
+_HYPR_GEOMETRY = {"place_window": ("x", "y"), "resize_window": ("width", "height")}
+
+# how long a resize's read-back waits for the app's answer, and how often it
+# reads: an app at 60 Hz draws its next frame within about 17 ms, a busy one
+# later
+_RESIZE_READ_FOR = 0.3
+_RESIZE_READ_STEP = 0.03
+
+# what a place, center or resize asked Hyprland for, and the reply when the
+# read-back shows it was done
+_GEOMETRY_ASKED = {
+    "place_window": "move {target} to ({x}, {y})",
+    "center_window": "center {target} at ({x}, {y})",
+    "resize_window": "resize {target} to {w}x{h}",
+}
+_GEOMETRY_DONE = {
+    "place_window": "moved {target} to ({x}, {y})",
+    "center_window": "centered {target} at ({x}, {y})",
+    "resize_window": "resized {target} to {w}x{h}",
+}
+
+
+def _check_hypr_args(action: str, workspace: str, given: dict[str, Any]) -> None:
+    """hypr's argument errors that do not depend on the desktop: a missing
+    workspace where the action needs one, and the geometry numbers. A
+    sequence checks them for every step before step 0 runs."""
+    if action == "workspace" and not workspace:
+        raise ValueError("workspace action needs `workspace`")
+    if action == "move_window" and not workspace:
+        raise ValueError("move_window needs `workspace`")
+    _check_geometry_args(action, given)
+
+
+def _check_geometry_args(action: str, given: dict[str, Any]) -> None:
+    """x and y belong to place_window, width and height to resize_window. A
+    number passed to any other action would be ignored, and the reply would
+    describe a change nobody asked Hyprland for."""
+    wanted = set(_HYPR_GEOMETRY.get(action, ()))
+    passed = {k for k, v in given.items() if v is not None}
+    if passed - wanted:
+        raise ValueError(f"{action} takes no {' or '.join(sorted(passed - wanted))}")
+    if wanted - passed:
+        raise ValueError(f"{action} needs {' and '.join(_HYPR_GEOMETRY[action])}")
+
+
+def _require_floating(action: str, client: dict[str, Any] | None) -> None:
+    """Refuse, with the way out, a window Hyprland would not pin or move:
+    a tiled one, or one that is fullscreen or maximized."""
+    if client is None:
+        return  # nothing is focused, so Hyprland has nothing to act on either
+    addr = client.get("address", "?")
+    mode = client.get("fullscreen")
+    if mode:
+        undo = "maximize" if mode == 1 and mode is not True else "fullscreen"
+        state = "maximized" if undo == "maximize" else "fullscreen"
+        raise ValueError(
+            f"{addr} is {state}, and {action} needs it windowed: "
+            f"hypr(action='{undo}', target='{addr}') restores it first"
+        )
+    if not client.get("floating"):
+        raise ValueError(
+            f"{addr} is tiled, and {action} works on a floating window: "
+            f"hypr(action='toggle_floating', target='{addr}') floats it first"
+        )
+
+
+def _refuse_pulling_the_human(action: str, target: str) -> None:
+    """In automatic background mode, refuse fullscreen or maximize on a
+    named window the human is not in, when the session runs the hyprlang
+    config manager: its fullscreen works only on the focused window, so
+    the call would take the human's focus and pull them to the window's
+    workspace, which automatic mode never does unasked. A focused window
+    that cannot be read fails closed: the error propagates."""
+    if (hyprctl.query("activewindow") or {}).get("address") == target:
+        return  # the human is in it, so it runs on their screen as asked
+    raise trust.TrustError(
+        f"{action} on {target} would have to focus it first, which takes the human's focus "
+        "and pulls them to its workspace: on this session's hyprlang config, Hyprland's "
+        "fullscreen works only on the focused window. Ask the human, or with their "
+        f"go-ahead call hypr(action='focus_window', target='{target}') and then {action}"
+    )
+
+
+def _refuse_toggling_on_screen(action: str, target: str, client: dict[str, Any] | None) -> None:
+    """In automatic background mode on the Lua config manager, refuse
+    fullscreen or maximize on a window the human is not in when its
+    workspace is on screen. Hyprland 0.57 takes the keyboard focus from the
+    human's window when another window on a shown workspace goes fullscreen
+    or maximized, and does not give it back on the toggle back; on another
+    monitor the window covers what the human is looking at. A window on a
+    hidden workspace toggles out of sight. Unreadable state fails closed:
+    the error propagates."""
+    if (hyprctl.query("activewindow") or {}).get("address") == target:
+        return  # the human is in it, so it runs on their screen as asked
+    ws = hyprctl.workspace_ref((client or {}).get("workspace"))
+    if ws is None or ws not in hyprctl.visible_workspaces(hyprctl.query("monitors")):
+        return
+    raise trust.TrustError(
+        f"{action} on {target} would change the human's screen: its workspace {ws} is on "
+        "screen, and Hyprland takes the keyboard focus from the human's window when another "
+        "window there goes fullscreen or maximized. Ask the human, or with their go-ahead "
+        f"call hypr(action='focus_window', target='{target}') and then {action}"
+    )
+
+
+def _floating_rect(
+    action: str,
+    client: dict[str, Any],
+    x: int | None,
+    y: int | None,
+    width: int | None,
+    height: int | None,
+) -> tuple[int, int, int, int]:
+    """Where place_window, resize_window or center_window leaves the window,
+    worked out and checked before anything is sent. Its middle has to stay
+    on its own monitor: the result is then on screen, and the window never
+    drifts toward another monitor, whose workspace may be the human's.
+    Coordinates are global logical pixels, the space of `at` and `size`."""
+    addr = client.get("address", "?")
+    monitors = hyprctl.query("monitors") or []
+    mon = next((m for m in monitors if m.get("id") == client.get("monitor")), None)
+    if mon is None:
+        raise ValueError(f"cannot tell which monitor {addr} is on; call desktop() and retry")
+    mx, my, mw, mh = hyprctl.logical_rect(mon)
+    ax, ay = client.get("at") or (mx, my)
+    w, h = client.get("size") or (1, 1)
+    if action == "center_window":
+        x, y = mx + (mw - w) // 2, my + (mh - h) // 2
+    elif action == "resize_window":
+        w, h, x, y = int(width or 0), int(height or 0), ax, ay
+        if not (1 <= w <= mw and 1 <= h <= mh):
+            raise ValueError(
+                f"{w}x{h} does not fit {mon.get('name')} ({mw}x{mh}); give a size between "
+                "1x1 and the monitor's"
+            )
+    else:  # place_window keeps the size; _check_geometry_args saw both numbers
+        x, y = int(x or 0), int(y or 0)
+    if not hyprctl.contains((mx, my, mw, mh), x + w / 2, y + h / 2):
+        raise ValueError(
+            f"{action} would put the middle of {addr} at ({x + w // 2}, {y + h // 2}), "
+            f"off its monitor {mon.get('name')} ({mx},{my} {mw}x{mh}); keep it on that "
+            "monitor. To put a window on another monitor, move_window it to the "
+            "workspace that monitor shows"
+        )
+    return x, y, w, h
+
+
+def _geometry_read_back(action: str, target: str, x: int, y: int, w: int, h: int) -> str:
+    """What Hyprland made of a place, center or resize, read from clients
+    after the dispatch. Hyprland answers "ok" whatever it then applied:
+    misc:float_force_onscreen can keep a window inside its monitor, 0.57
+    resizes a floating window about its middle, which moves its top-left,
+    and the app holds it to its own minimum and maximum size. That last
+    one comes later: Hyprland takes the size asked at once and tells the
+    app on its next event-loop turn, and the clamp applies when the app
+    next commits (CWindow::commitWindow calls clampWindowSize, 0.55 to
+    0.57.1). So a resize reads on, every _RESIZE_READ_STEP, until the size
+    is no longer the one asked or _RESIZE_READ_FOR has passed; a move keeps
+    the size and is read once. The reply says where the window is now, and
+    says so when that is not what was asked: the position for a place or
+    center, the size for a resize. A read that fails, or a window gone,
+    claims nothing."""
+    asked = _GEOMETRY_ASKED[action].format(target=target, x=x, y=y, w=w, h=h)
+    deadline = time.monotonic() + _RESIZE_READ_FOR
+    while True:
+        try:
+            client = next((c for c in hyprctl.query("clients")
+                           if c.get("address") == target), None)
+        except Exception as exc:
+            return (f"asked Hyprland to {asked}; it answered ok, but where the window is now "
+                    f"could not be read back ({exc})")
+        if client is None:
+            return f"asked Hyprland to {asked}, but {target} is no longer in the window list"
+        try:
+            (ax, ay), (aw, ah) = ((int(a), int(b)) for a, b in (client["at"], client["size"]))
+        except (KeyError, TypeError, ValueError):
+            return (f"asked Hyprland to {asked}; it answered ok, but its window list does not "
+                    f"say where {target} is now")
+        if action != "resize_window" or (aw, ah) != (w, h) or time.monotonic() >= deadline:
+            break
+        time.sleep(_RESIZE_READ_STEP)
+    now = f"at ({ax}, {ay}), {aw}x{ah}"
+    if (aw, ah) == (w, h) if action == "resize_window" else (ax, ay) == (x, y):
+        return (_GEOMETRY_DONE[action].format(target=target, x=x, y=y, w=w, h=h)
+                + f"; Hyprland reports it {now}")
+    why = (" (an app can hold its window to its own minimum or maximum size)"
+           if action == "resize_window" else "")
+    return f"asked Hyprland to {asked}, but it reports {target} {now}{why}"
+
+
+def _special_state(name: str) -> str:
+    """What a toggle of special:<name> left on screen, read back from the
+    monitors: Hyprland answers "ok" whether it showed or hid it. Hyprland
+    0.57 names it in `address`, 0.56 in `name`."""
+    full = f"special:{name}"
+    try:
+        monitors = hyprctl.query("monitors") or []
+    except Exception:
+        return f"toggled {full}"
+    for m in monitors:
+        ws = m.get("specialWorkspace") or {}
+        if full in (ws.get("address"), ws.get("name")):
+            return f"{full} is shown on {m.get('name')}"
+    return f"{full} is hidden"
+
+
+
 @journal.journaled("act")
-def hypr(action: str, target: str = "", workspace: str = "", then: str = "none") -> list[Any] | str:
-    """Window/workspace ops over IPC (instant, no vision).
-    action='workspace' (workspace: number/name/'special:name') |
-    'focus_window' (target: address or selector) | 'move_window' (target + workspace,
-    silent) | 'close_window' (target) | 'fullscreen' (target?) |
-    'toggle_floating' (target?). `then` ('desktop'|'screenshot'|'ui'|'none')
-    appends the result to this call. While the background guarantee is on
-    (HYPRUSE_BACKGROUND=1), workspace, focus_window and fullscreen are
-    refused because they change the human's view, and move_window moves
-    only to the agent's own workspaces."""
-    safety.touch(f"hypr:{action}")
+def hypr(
+    action: HyprAction,
+    target: str = "",
+    workspace: str = "",
+    then: Then = "none",
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+) -> list[Any] | str:
+    """Window/workspace ops. action: 'workspace' (workspace: number, name or
+    'special:name') | 'focus_window' (target) | 'move_window' (target +
+    workspace, silent; for another monitor, the workspace it shows) |
+    'close_window' (target) | 'fullscreen' (target?; a `maximized` window
+    goes fullscreen) | 'maximize' (target?) | 'toggle_floating' (target?) |
+    'toggle_pin' (target?) | 'place_window' (target + x, y: new top-left) |
+    'resize_window' (target + width, height) | 'center_window' (target) |
+    'toggle_special' (workspace: scratchpad name, default 'special'). No
+    target: the focused window. Pin, place, resize and center need a
+    floating window; the last three reply with where Hyprland put it.
+    Automatic mode refuses on a target the human is not in: toggle_pin, and
+    fullscreen or maximize while its workspace is on screen.
+    HYPRUSE_BACKGROUND=1 refuses workspace, focus_window, fullscreen,
+    maximize, toggle_pin, toggle_special and toggle_floating with no target;
+    move_window only to the agent's workspaces."""
     _check_then(then)
-    target = _select(target.strip()) if hyprctl.is_selector(target) else _bare(target)
-    _note_clients()  # what wait_for(window_open) counts as already there
+    safety.touch(f"hypr:{action}")
     workspace = workspace.strip()
     # every argument is checked before any guard runs and before anything
     # is dispatched, so a bad call cannot half-run and a dry run raises
     # exactly what the real call would
     if action not in _HYPR_PLANS:
-        raise ValueError(
-            f"unknown action {action!r}: workspace|focus_window|move_window|"
-            "close_window|fullscreen|toggle_floating"
-        )
-    if action == "workspace" and not workspace:
-        raise ValueError("workspace action needs `workspace`")
-    if action == "move_window" and not workspace:
-        raise ValueError("move_window needs `workspace`")
+        raise ValueError(f"unknown action {action!r}: {'|'.join(_HYPR_PLANS)}")
+    # before the selector is resolved: an action that takes no window says
+    # so, rather than that no window matches
+    refusal = _hypr_target_problem(action, target.strip(), workspace)
+    if refusal is not None:
+        raise ValueError(refusal)
+    target = _select(target.strip()) if hyprctl.is_selector(target) else _bare(target)
+    _note_clients()  # what wait_for(window_open) counts as already there
+    _check_hypr_args(action, workspace, {"x": x, "y": y, "width": width, "height": height})
     if workspace:
         _workspace(workspace)
-    if action in ("focus_window", "move_window", "close_window") or (
-        target and action in ("fullscreen", "toggle_floating")
-    ):
+    if action in _HYPR_NEEDS_TARGET or (target and action in _HYPR_ACTIVE_DEFAULT):
         _addr(target)  # the shape; that the window exists is checked below
     if bg.mode() == bg.GUARANTEE:
         # what changes the human's view; the rest is confined to the agent's
@@ -2320,39 +3049,66 @@ def hypr(action: str, target: str = "", workspace: str = "", then: str = "none")
                 bg.refuse(f"workspace {workspace} is on screen, so the window would show in the "
                           "human's sight")
     # confinement: any action naming a specific window must stay in scope;
-    # fullscreen/toggle_floating with no target hit the ACTIVE window, so
-    # resolve and guard that too, and check the seat has not moved under us
-    # (in strict mode, so we do not fullscreen a window the human just
+    # the _HYPR_ACTIVE_DEFAULT actions with no target hit the ACTIVE window,
+    # so resolve and guard that too, and check the seat has not moved under
+    # us (in strict mode, so we do not fullscreen a window the human just
     # refocused). The seat guard also runs for what takes the human's view
     # or focus whatever it names: a workspace switch (relative ones depend
-    # on the seat) and focus_window. Other address-targeted actions name
-    # their window and skip it, to avoid false refusals.
-    if action in ("workspace", "focus_window"):
+    # on the seat), a scratchpad shown or hidden, and focus_window. Other
+    # address-targeted actions name their window and skip it, to avoid
+    # false refusals.
+    if action in ("workspace", "focus_window", "toggle_special"):
         trust.guard_seat()
-    active = None
-    if target and action != "workspace":
+    client: dict[str, Any] | None = None
+    if target and action not in _HYPR_NO_WINDOW:
         # Hyprland matches an address as an exact lowercase string and
         # answers "ok" when it matches no window: float, move and close then
         # do nothing, and this tool would report that they happened (#11).
         # So the window is looked up here, by the name Hyprland gives it,
         # and above the dry-run return so a rehearsal refuses it too.
         target = target.lower()
-        trust.guard_client(_resolve_window(target))
-    elif not target and action in ("fullscreen", "toggle_floating"):
+        client = _resolve_window(target)
+        trust.guard_client(client)
+    elif not target and action in _HYPR_ACTIVE_DEFAULT:
         trust.guard_seat()
-        # fails closed: an unreadable compositor is not "nothing focused"
-        active = _guarded_active_client()
-        if active is not None:
-            trust.guard_client(active)
+        # fails closed: an unreadable compositor is not "nothing focused",
+        # and Hyprland still acts on its focused window
+        client = _guarded_active_client()
+        if client is not None:
+            trust.guard_client(client)
+    if action in _HYPR_FLOATING_ONLY:
+        _require_floating(action, client)
+    if client is not None and action in ("place_window", "resize_window", "center_window"):
+        x, y, width, height = _floating_rect(action, client, x, y, width, height)
+    # fullscreen and maximize on a named window: the Lua config manager's
+    # dispatcher takes the window and focuses nothing. The hyprlang one
+    # acts only on the focused window, so the window has to take the
+    # human's focus first, and with it their workspace.
+    by_window = False
+    if target and action in ("fullscreen", "maximize"):
+        by_window = hyprctl.provider() == hyprctl.LUA
+        if bg.mode() == bg.AUTO:
+            if not by_window:
+                _refuse_pulling_the_human(action, target)
+            else:
+                _refuse_toggling_on_screen(action, target, client)
+    if target and action == "toggle_pin" and bg.mode() == bg.AUTO:
+        _refuse_pinning_for_the_human(target)
+    if action in _HYPR_MOVES_CURSOR:
+        _refuse_while_held(_HYPR_MOVES_CURSOR[action])
+    special = workspace.removeprefix("special:") or "special"
     if journal.dry_run():
         return _acted(
             f"{_DRY} "
             + _HYPR_PLANS[action].format(
-                target=target, workspace=workspace, target_or_active=target or "the active window"
+                target=target, workspace=workspace, target_or_active=target or "the active window",
+                special=special, x=x, y=y, width=width, height=height,
             ),
             then,
         )
-    caused = _hypr_causes(action, target, active) if trust.strict_on() else {}
+    # with no target, the window the guards checked: a toggle is pinned to it
+    active = None if target else client
+    caused = _hypr_causes(action, target, active, by_window) if trust.strict_on() else {}
     if action == "workspace":
         hyprctl.dispatch("workspace", workspace)
         msg = f"on workspace {workspace}"
@@ -2364,61 +3120,100 @@ def hypr(action: str, target: str = "", workspace: str = "", then: str = "none")
         msg = f"moved {target} to workspace {workspace}"
     elif action == "close_window":
         msg = _close_and_confirm(target)
-    elif action == "fullscreen":
-        if target:
-            hyprctl.dispatch("focuswindow", _addr(target))
-            # fullscreen acts on the focused window: the one the guards
-            # checked must be it
-            _focus_landed(_addr(target).removeprefix("address:"), "the fullscreen")
-            hyprctl.dispatch("fullscreen", "0")
-            msg = "fullscreen toggled"
+    elif action in ("fullscreen", "maximize"):
+        mode = "0" if action == "fullscreen" else "1"
+        if target and by_window:
+            hyprctl.dispatch("fullscreen", mode, _addr(target))
+            msg = f"{action} toggled"
+        elif target:
+            # one batch, so no focus change can land between the two and
+            # turn the toggle onto the human's window; before it, the focus
+            # the solo focuswindow asked for has to have landed: a lock, a
+            # launcher or a dialog keeping it would get the toggle
+            hyprctl.focus_and_fullscreen(
+                _addr(target), mode, landed=lambda: _focus_landed(target, f"the {action}"))
+            msg = f"{action} toggled"
         elif active is not None and hyprctl.provider() == hyprctl.LUA:
             # pinned to the window the guards checked, not whichever has the
             # focus when the dispatch lands
-            hyprctl.dispatch("fullscreen", "0", f"address:{active['address']}")
-            msg = f"fullscreen toggled on {_pinned(active)}"
+            hyprctl.dispatch("fullscreen", mode, f"address:{active['address']}")
+            msg = f"{action} toggled on {_pinned(active)}"
         elif active is not None:
             # hyprlang's fullscreen takes no window: the checked window must
             # still be the focused one, read right before the dispatch
-            _still_focused(active, "the fullscreen")
-            hyprctl.dispatch("fullscreen", "0")
-            msg = (f"fullscreen toggled on {_pinned(active)} (its focus checked right before; "
+            _still_focused(active, f"the {action}")
+            hyprctl.dispatch("fullscreen", mode)
+            msg = (f"{action} toggled on {_pinned(active)} (its focus checked right before; "
                    "hyprlang's fullscreen acts on whichever window has the focus)")
         else:
-            hyprctl.dispatch("fullscreen", "0")
-            msg = "fullscreen toggled"
-    else:  # toggle_floating, the last of _HYPR_PLANS
+            hyprctl.dispatch("fullscreen", mode)
+            msg = f"{action} toggled"
+    elif action in ("toggle_floating", "toggle_pin"):
         pinned = target or (active["address"] if active is not None else "")
         args = (_addr(pinned),) if pinned else ()
-        hyprctl.dispatch("togglefloating", *args)
-        msg = f"floating toggled on {_pinned(active)}" if not target and active else (
-            "floating toggled")
-    if action == "workspace":
+        hyprctl.dispatch("togglefloating" if action == "toggle_floating" else "pin", *args)
+        what = "floating" if action == "toggle_floating" else "pin"
+        msg = f"{what} toggled on {_pinned(active)}" if not target and active else (
+            f"{what} toggled")
+    elif action in ("place_window", "center_window", "resize_window"):
+        # _floating_rect worked out all four numbers above
+        x, y, width, height = int(x or 0), int(y or 0), int(width or 0), int(height or 0)
+        if action == "resize_window":
+            hyprctl.dispatch("resizewindowpixel", f"exact {width} {height},{_addr(target)}")
+        else:
+            hyprctl.dispatch("movewindowpixel", f"exact {x} {y},{_addr(target)}")
+        msg = _geometry_read_back(action, target, x, y, width, height)
+    else:  # toggle_special, the last of _HYPR_PLANS
+        hyprctl.dispatch("togglespecialworkspace", special)
+        msg = _special_state(special)
+    if action in ("workspace", "toggle_special"):
         # our own view change: which window it lands on cannot be predicted
         trust.remember_seat()
         return _acted(msg, then)
     return _acted(msg + trust.remember_seat_after(**caused), then)
 
 
-def _hypr_causes(action: str, target: str, active: dict[str, Any] | None) -> dict[str, Any]:
+def _refuse_pinning_for_the_human(target: str) -> None:
+    """In automatic background mode, refuse toggle_pin on a named window the
+    human is not in: Hyprland shows a pinned window on every workspace, so
+    pinning one from a hidden agent workspace brings it into their sight.
+    A focused window that cannot be read fails closed: the error
+    propagates."""
+    if (hyprctl.query("activewindow") or {}).get("address") == target:
+        return  # the human is in it, so it runs on their screen as asked
+    raise trust.TrustError(
+        f"toggle_pin on {target} would change the human's screen: Hyprland shows a pinned "
+        "window on every workspace, in the human's sight. Ask the human, or with their "
+        f"go-ahead call hypr(action='focus_window', target='{target}') and then toggle_pin"
+    )
+
+
+def _hypr_causes(action: str, target: str, active: dict[str, Any] | None,
+                 by_window: bool = False) -> dict[str, Any]:
     """What a hypr action may do to the seat, read before it acts: the
     window it names (or the active one), focused with focuswindow by
-    focus_window and a targeted fullscreen, and for a close or a move the
-    others on that window's workspace, one of which Hyprland focuses."""
+    focus_window and a targeted fullscreen or maximize that has to focus
+    it first (not one toggled by window, which warps nothing), and for a
+    close or a move the others on that window's workspace, one of which
+    Hyprland focuses."""
     with contextlib.suppress(Exception):
         clients = hyprctl.query("clients")
         mine = next((c for c in clients if c.get("address") == target), None) if target else active
         if mine is None:
             return {}
-        if action == "focus_window" or (action == "fullscreen" and target):
+        if action == "focus_window" or (
+                action in ("fullscreen", "maximize") and target and not by_window):
             return {"warped": [mine]}
         windows = [mine]
         if action in ("close_window", "move_window"):
             ws = hyprctl.workspace_ref(mine.get("workspace"))
             windows += [c for c in clients if hyprctl.workspace_ref(c.get("workspace")) == ws]
+        if action in ("place_window", "resize_window", "center_window"):
+            # a window moved or resized away from the cursor, or onto it,
+            # hands follow_mouse's focus to whatever is under the cursor now
+            return {"windows": windows, "under_cursor": True}
         return {"windows": windows}
     return {}
-
 
 def _await_new_window(
     before: set[str], wait_s: float, accept: Callable[[dict[str, Any]], bool] | None = None
@@ -2454,6 +3249,20 @@ def _program(command: str) -> str:
     return ""
 
 
+def _same_app(command: str) -> Callable[[str], bool]:
+    """Whether a window class is the launched program's own, past its
+    wrappers and a Flatpak id's dots."""
+    prog = _norm(_program(command))
+
+    def same_app(cls: str) -> bool:
+        c, last = _norm(cls), _norm(cls.rsplit(".", 1)[-1])
+        if len(prog) < 3 or len(c) < 3:
+            return False
+        return prog in c or c in prog or (len(last) >= 3 and (last in prog or prog in last))
+
+    return same_app
+
+
 # The environment variable a launch exports to the command it runs, with a
 # random value: the command and everything it starts inherit it, which is
 # what ties a new window to this launch rather than to the moment it opened.
@@ -2461,11 +3270,20 @@ _LAUNCH_VAR = trust.LAUNCH_VAR
 
 
 def _with_token(command: str, token: str) -> str:
-    """`command` with this launch's token exported first. Hyprland runs it
-    with /bin/sh -c, after the [rule] it may start with."""
-    rule = re.match(r"\s*\[[^\]]*\]\s*", command)
-    head = rule.group(0) if rule else ""
-    return f"{head}export {_LAUNCH_VAR}={token}; {command[len(head):]}"
+    """`command` with this launch's token exported first, and under
+    HYPRUSE_LAUNCH_A11Y the variables that switch an app's accessibility on,
+    in the same export. Hyprland runs it with /bin/sh -c, after the [rule]
+    block it may start with, which stays first, where Hyprland reads it
+    (_own_rule): behind the export it reached the shell as a command, which
+    exits 127."""
+    own, rest = _own_rule(command)
+    env = [f"{_LAUNCH_VAR}={token}"] if token else []  # none in a dry run's plan
+    if os.environ.get("HYPRUSE_LAUNCH_A11Y", "").lower() in ("1", "true", "yes", "on"):
+        env.append(_A11Y_ENV)
+    if not env:
+        return command
+    export = f"export {' '.join(env)}; "
+    return f"{own} {export}{rest}" if own else export + command
 
 
 def _carries_token(pid: Any, token: str) -> bool:
@@ -2491,8 +3309,9 @@ def _on_workspace(workspace: str, ws: Any) -> bool:
     """Whether a workspace record (or an event's workspace name) is the one
     a launch's rule names."""
     rec = ws if isinstance(ws, dict) else {"name": str(ws)}
-    name = str(rec.get("name", ""))
-    return bg.matches(workspace, rec) or name in (workspace, workspace.removeprefix("name:"))
+    # every selector that names it, so `special` finds a window Hyprland
+    # reports on special:special
+    return workspace in _workspace_selectors(rec) or bg.matches(workspace, rec)
 
 
 def _record_of(win: dict[str, Any]) -> dict[str, Any]:
@@ -2509,6 +3328,7 @@ def _record_of(win: dict[str, Any]) -> dict[str, Any]:
         if attempt == 0:
             time.sleep(0.1)
     return win
+
 
 
 def _launched_window(
@@ -2529,13 +3349,7 @@ def _launched_window(
     another process (xdg-open, gtk-launch, D-Bus activation, a systemd
     service) carries no token to its window, so that window is at most
     "class"."""
-    prog = _norm(_program(command))
-
-    def same_app(cls: str) -> bool:
-        c, last = _norm(cls), _norm(cls.rsplit(".", 1)[-1])
-        if len(prog) < 3 or len(c) < 3:
-            return False
-        return prog in c or c in prog or (len(last) >= 3 and (last in prog or prog in last))
+    same_app = _same_app(command)
 
     def classify(win: dict[str, Any]) -> str | None:
         record = _record_of(win)
@@ -2585,6 +3399,36 @@ def _launch_and_wait(
     return win
 
 
+# HYPRUSE_LAUNCH_A11Y=1: the apps `launch` starts get their toolkits'
+# accessibility switches. Chromium and Electron read ACCESSIBILITY_ENABLED,
+# Firefox GNOME_ACCESSIBILITY, Qt 6 QT_LINUX_ACCESSIBILITY_ALWAYS_ON.
+# Hyprland strips the `[workspace N silent]` rule and runs the rest through
+# /bin/sh -c, so an export in front reaches every process the command starts,
+# and touches nothing outside them. A process that is already running (a
+# single-instance app's) never sees it.
+_A11Y_ENV = "ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
+
+
+def _own_rule(command: str) -> tuple[str, str]:
+    """A command's own leading rule block (`[float] foot`) and the rest, as
+    Hyprland splits them (CExecutor::spawnWithRules): it trims the command,
+    takes a leading `[` up to the first `]` as window rules and runs the
+    rest through /bin/sh -c. It reads that one block only, and runs nothing
+    for a block that never closes, so that is refused here."""
+    text = command.strip()
+    if not text.startswith("["):
+        return "", command
+    end = text.find("]")
+    if end < 0:
+        raise ValueError(
+            f"{command!r} opens a [rule] block with no closing ], and Hyprland runs nothing "
+            "for it; close the block or leave it out"
+        )
+    return text[: end + 1], text[end + 1:].lstrip()
+
+
+
+
 @journal.journaled("act")
 def launch(
     command: str, workspace: str = "", wait_s: float = 8.0, background: bool | None = None
@@ -2612,6 +3456,9 @@ def launch(
     _note_clients()  # what wait_for(window_open) counts as already there
     known_before = set(_known_clients or ())  # the windows there before the wait
     wait_s = min(max(wait_s, 1.0), 30.0)
+    # refused here, not by hyprctl, so a dry run refuses what the real call would
+    hyprctl.refuse_argument(command)
+    own_rule, _ = _own_rule(command)
     # Background mode: with no workspace, automatic mode and the guarantee
     # open the app on the next agent workspace that is off screen
     # (background=false refuses under the guarantee, here); the guarantee
@@ -2658,8 +3505,41 @@ def launch(
                    else "; pass background=false to open it on the human's workspace")
             )
     rule = f"[workspace {_workspace(workspace)} silent] " if workspace else ""
+    if rule and own_rule:
+        raise ValueError(
+            f"the command starts with its own [rule] block, {own_rule}, and launch places the "
+            f"app with {rule.strip()}; Hyprland reads only the first block, so yours would "
+            "run as a shell command and fail. Leave it out and shape the window once it is "
+            "open (hypr toggle_floating, place_window, resize_window)"
+            + ("" if mode == bg.GUARANTEE
+               else ", or pass background=false with no workspace to run the command as given")
+        )
+    if hinput.held_down():
+        # a placed launch runs only when its workspace is proven off screen
+        target = _launch_target(workspace) if rule else ""
+        if target is None:
+            _refuse_while_held(
+                f"hypruse cannot tell before the launch which workspace {workspace!r} is, "
+                "so the app's window could open on the human's screen and take the focus"
+            )
+        shown = _shown_workspaces(hyprctl.query("monitors")) if target else []
+        if not target or any(target in _workspace_selectors(ws) for ws in shown):
+            _refuse_while_held("the app's window would open on the human's screen and take "
+                               "the focus")
+        # an app that is already running opens the new window from its
+        # running process, which ignores the rule: on the human's screen
+        same_app = _same_app(command)
+        running = next((c for c in hyprctl.query("clients")
+                        if same_app(str(c.get("class", "")))), None)
+        if running:
+            _refuse_while_held(
+                f"{running.get('class')} is already running (window {running['address']}), so "
+                "its new window would open from the running process on the human's screen, "
+                "whatever workspace the launch names, and take the focus"
+            )
     if journal.dry_run():
-        return f"{_DRY} run {rule + command} and wait up to {wait_s:.0f}s for its window"
+        return (f"{_DRY} run {rule + _with_token(command, '')} and wait up to "
+                f"{wait_s:.0f}s for its window")
     active_before = _active_address() if rule else None
     # never "the next window anyone opens": that was the human's, as often
     # as not, and it became the agent's (in `launched` scope, tagged)
@@ -2676,8 +3556,10 @@ def launch(
         # a window that maps late is recorded then, by its token (V68)
         trust.note_launch(token, pending=True)
         return (
-            f"launched, but no new window appeared within {wait_s:.0f}s, slow or "
-            "single-instance apps may open late and on their own workspace; call "
+            f"no new window appeared within {wait_s:.0f}s, and Hyprland does not report "
+            "whether the command ran: one the shell could not run (a misspelled program, "
+            "or one not on Hyprland's PATH) fails without a word. A slow or "
+            "single-instance app may also open late and on its own workspace; call "
             "desktop() to find the window, then hypr move_window if needed. A window "
             f"the command opens within {trust.LAUNCH_PENDING_S / 60:.0f} minutes is still "
             "recorded as the agent's (HYPRUSE_CONFINE=launched, HYPRUSE_MARK) when hypruse "
@@ -2763,6 +3645,17 @@ def launch(
                 "this broke HYPRUSE_BACKGROUND=1: the new window took the human's keyboard "
                 "focus; tell the human"
             )
+    # the agent's own window must not pull the human over when it asks for
+    # focus, and should keep drawing while hidden (background.calm): only one
+    # proven to be this launch's, or moved onto the agent's workspace. A
+    # window of the human's app left where it opened stays as they set it
+    if workspace and (mode != bg.OFF or background is True) and (proven or moved):
+        calm_note = ""
+        with contextlib.suppress(trust.TrustError):  # a malformed range: not the agent's
+            if bg.is_agent_workspace(workspace):
+                calm_note = bg.calm(win["address"])
+        if calm_note:
+            result["note"] = (result["note"] + "; " if result.get("note") else "") + calm_note
     # the new window taking the focus is the launch's doing, and so is
     # Hyprland focusing another window where it opened once it is moved
     # away, one that was there before the wait; any other change since the
@@ -2793,6 +3686,53 @@ def _shown_workspaces(monitors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _workspace_selectors(ws: dict[str, Any]) -> set[str]:
+    """Every selector hypruse accepts that names this workspace record: its
+    number, its name bare or as name:x (a scratchpad's name is special:x),
+    and `special` for the unnamed scratchpad. Hyprland 0.57 shows a renamed
+    workspace by its new name and keeps the name selectors use in address,
+    so both count, as in _workspace_aliases. 0.56's negative ids for named
+    and special workspaces name nothing."""
+    out: set[str] = set()
+    if isinstance(ws.get("id"), int) and ws["id"] > 0:
+        out.add(str(ws["id"]))
+    for name in (str(ws.get("name") or ""), str(ws.get("address") or "")):
+        if name:
+            out |= {name, f"name:{name}"}
+        if name == "special:special":
+            out.add("special")
+    return out
+
+
+def _launch_target(selector: str) -> str | None:
+    """The workspace a placed launch names, in a spelling
+    _workspace_selectors gives, or None when that cannot be settled before
+    the launch. Hyprland reads the rule's workspace only when the window
+    maps: a relative one (+1, -1, r+1, m+1, e+1, also with - or ~),
+    previous and empty name a workspace only then, and any of them can name
+    one shown on another monitor. A selector Hyprland may read as one of
+    those (starting special, empty or prev) and a bare name no workspace
+    has yet are not settled either: where such a window opens is not
+    checked here. Hyprland places a window by the rule's first word only, so
+    a selector with a space in it is never settled; nor is "next", which it
+    reads as the workspace after the active one."""
+    if any(c.isspace() for c in selector) or selector == "next":
+        return None
+    if selector.isascii() and selector.isdigit():
+        number = int(selector)  # 03 is workspace 3; 0 is none
+        return str(number) if 0 < number <= bg._MAX_ID else None
+    if selector == "special":
+        return "special:special"
+    if selector.startswith(("special:", "name:")):
+        return selector if selector.partition(":")[2] else None
+    if selector.startswith(("special", "empty", "prev", "+", "-")) or (
+        len(selector) > 1 and selector[0] in "rme" and selector[1] in "+-~"
+    ):
+        return None
+    names = {str(w.get("name", "")) for w in hyprctl.query("workspaces") or []}
+    return selector if selector in names else None
+
+
 def _confine_allows() -> Callable[[str], bool] | None:
     """HYPRUSE_CONFINE=workspace:... narrows the agent workspaces an app may
     open on: one outside the scope could be neither used, moved nor closed."""
@@ -2819,6 +3759,7 @@ The same tools as shell verbs (for agents that run commands): hypruse --help
 """
 
 
+
 @journal.journaled("observe")
 def binds() -> list[dict[str, Any]]:
     """The user's own Hyprland keybinds: combo, action, arg, and a
@@ -2837,7 +3778,7 @@ def binds() -> list[dict[str, Any]]:
 # looking at something the human owns (an observation a privacy audit
 # wants), a WRITE changes state (an action replay re-issues).
 @journal.journaled(lambda args: "act" if args.get("action") == "write" else "observe")
-def clipboard(action: str, text: str = "") -> str:
+def clipboard(action: ClipboardAction, text: str = "") -> str:
     """Clipboard access (opt-in surface: this tool exists only when the
     user set HYPRUSE_CLIPBOARD=1 in the server env). action='read'
     returns the clipboard's text content | 'write' (text) replaces it.
@@ -2861,8 +3802,9 @@ def clipboard(action: str, text: str = "") -> str:
     raise ValueError(f"unknown action {action!r}: read|write")
 
 
+
 @journal.journaled("act")
-def use_bind(combo: str, then: str = "none") -> list[Any] | str:
+def use_bind(combo: str, then: Then = "none") -> list[Any] | str:
     """Run one of the user's own Hyprland keybinds by its combo (from the
     `binds` tool), e.g. 'SUPER+F'. This executes the bound action directly
     (the only reliable way: synthetic keypresses do not trigger compositor
@@ -2874,17 +3816,20 @@ def use_bind(combo: str, then: str = "none") -> list[Any] | str:
     while HYPRUSE_CONFINE is set or the background guarantee is on
     (HYPRUSE_BACKGROUND=1): a bind runs an arbitrary compositor action
     that cannot be scoped to a window."""
-    safety.touch("use_bind")
     _check_then(then)
+    safety.touch("use_bind")
     _note_clients()  # what wait_for(window_open) counts as already there
     trust.guard_seat()
     trust.guard_use_bind()  # an arbitrary compositor action escapes confinement
     bind = hyprctl.find_bind(combo)
     if bind is None:
         raise ValueError(f"no keybind {combo!r}; call binds() for the exact combos")
+    _refuse_while_held("a keybind runs a compositor action, which can move the focus or "
+                       "switch the workspace")
     if bind["action"] == hyprctl.LUA_BIND:
         return _use_lua_bind(bind, then)
     action, arg = bind["action"], bind.get("arg", "")
+    hyprctl.refuse_argument(arg)  # a rehearsal must refuse what the real call would
     if journal.dry_run():
         return _acted(f"{_DRY} run {bind['combo']}: {action} {arg}".rstrip(), then)
     # under HYPRUSE_STRICT the seat is read again right before the dispatch:
@@ -2931,7 +3876,28 @@ _WAIT_EVENTS = {
     "layer_close": {"closelayer"},
     "urgent": {"urgent"},
     "screencast": {"screencast"},
+    "scratchpad": {"activespecial"},
+    "fullscreen": {"fullscreen"},
+    "monitor_added": {"monitoradded"},
+    "monitor_removed": {"monitorremoved"},
+    "keyboard_layout": {"activelayout"},
+    "config_reload": {"configreloaded"},
 }
+
+# events whose payload carries nothing a `match` could find
+_UNMATCHABLE_EVENTS = frozenset({"config_reload"})
+
+
+def _wait_names(event: str, needle: str) -> set[str]:
+    """The socket2 events a wait listens for, or a refusal: an unknown
+    event, or a match on an event that carries no fields, which could only
+    wait out its whole timeout and then report a miss."""
+    names = _WAIT_EVENTS.get(event)
+    if names is None:
+        raise ValueError(f"unknown event {event!r}: {'|'.join(_WAIT_EVENTS)}")
+    if needle and event in _UNMATCHABLE_EVENTS:
+        raise ValueError(f"{event} carries no fields to match; wait for it without match")
+    return names
 
 
 def _event_matcher(needle: str) -> Callable[[str, dict[str, Any]], bool]:
@@ -2949,7 +3915,9 @@ def _event_matcher(needle: str) -> Callable[[str, dict[str, Any]], bool]:
         ref = payload.get("workspace") if "workspace" in payload else (
             payload.get("name") if _name == "workspace" else None
         )
-        return ref is not None and needle in _workspace_aliases(str(ref)).lower()
+        # a hidden scratchpad's event names no workspace, and an empty name
+        # would match every Hyprland 0.57 workspace that has no id
+        return bool(ref) and needle in _workspace_aliases(str(ref)).lower()
 
     return matches
 
@@ -3021,6 +3989,7 @@ def _wait_plan(
     return _already_satisfied(event, needle), _event_matcher(needle), None
 
 
+
 def _already_satisfied(event: str, needle: str) -> dict[str, Any] | None:
     """Level-triggered pre-check: has the awaited condition already
     happened? A trigger tool call returns before the agent can call
@@ -3082,38 +4051,46 @@ def _already_satisfied(event: str, needle: str) -> dict[str, Any] | None:
         )
         if mapped is not None:
             return {"event": "openlayer", "namespace": mapped["namespace"], "already": True}
+    # hypr toggle_special returns once the scratchpad is up, so its event has
+    # fired before the agent can wait for it. Filtered only, like workspace.
+    if event == "scratchpad" and needle:
+        for m in hyprctl.query("monitors") or []:
+            ws = m.get("specialWorkspace") or {}
+            name = str(ws.get("address") or ws.get("name") or "")
+            if name and any(needle in str(ws.get(k, "")).lower() for k in ("address", "name")):
+                return {"event": "activespecial", "workspace": name,
+                        "monitor": m.get("name", ""), "already": True}
     return None
 
 
+
 @journal.journaled("observe")
-def wait_for(event: str, match: str = "", timeout_s: float = 10) -> dict[str, Any] | str:
+def wait_for(event: WaitEvent, match: str = "", timeout_s: float = 10) -> dict[str, Any] | str:
     """Block until a desktop event happens (real compositor events, not
-    polling). event: 'window_open' | 'window_close' | 'workspace' |
-    'title_change' | 'layer_open' | 'layer_close' (layer-shell surfaces:
-    launchers, notification popups; match on the namespace, e.g. 'wofi') |
-    'urgent' (a window demands attention) | 'screencast' (screen sharing
-    started/stopped: state 1|0, owner monitor|window|region|workspace).
-    match: optional case-insensitive substring filter
-    over the event's fields (class/title/workspace name/address/namespace).
-    timeout_s 1-60, default 10. Returns the event payload, or a timeout
-    note; a filtered wait whose condition ALREADY holds (a matching window
-    opened since your last action or desktop call, the window is already
-    gone, the workspace already active, the layer already mapped) returns
-    instantly with `already: true` instead of missing an event that fired
-    before it could subscribe. An opened window carries `launched_by_agent`:
-    whether its process is one the agent started, or a child of one (its
-    class and title are the app's own claim). A window_close filtered by
-    class or title
-    waits for any of the matching windows to close. Use it after actions with
-    delayed effects: app startups, page loads that change a window title,
-    a launcher bind that pops a layer."""
-    names = _WAIT_EVENTS.get(event)
-    if names is None:
-        raise ValueError(f"unknown event {event!r}: {'|'.join(_WAIT_EVENTS)}")
+    polling). match: optional case-insensitive substring filter over the
+    event's fields (class/title/workspace name/address/namespace/monitor).
+    What some events carry: layer_open/layer_close (layer-shell surfaces:
+    launchers, notification popups; match the namespace, e.g. 'wofi') |
+    urgent (a window demands attention) | screencast (screen sharing
+    started/stopped: state 1|0, owner monitor|window|region|workspace) |
+    scratchpad (a special workspace shown, or hidden: then its workspace is
+    empty; match its name) | fullscreen (state 1: a window went fullscreen
+    or maximized, 0: one left it; names no window) | keyboard_layout (match
+    the layout) | config_reload (takes no match). timeout_s 1-60, default
+    10. Returns the event payload, or a timeout note; a filtered wait whose
+    condition ALREADY holds (a matching window opened since your last action
+    or desktop call, the window is already gone, the workspace already
+    active, the layer already mapped, the scratchpad already shown) returns
+    instantly with `already: true`. An opened window carries
+    `launched_by_agent`: whether its process is one the agent started, or a
+    child of one. A window_close filtered by class or title waits for any of
+    the matching windows to close. Use it after actions with delayed
+    effects: app startups, title changes, a bind that pops a layer."""
+    needle = match.lower()
+    names = _wait_names(event, needle)
     safety.touch(f"wait_for:{event}")
     _require_finite(timeout_s=timeout_s)
     timeout_s = min(max(timeout_s, 1.0), 60.0)
-    needle = match.lower()
 
     already, matcher, targets = _wait_plan(event, needle)
     if already is not None:
@@ -3219,11 +4196,13 @@ def _step_expected_signatures(step: dict[str, Any]) -> set[str]:
     if action == "workspace":
         return {f"workspace:{step.get('workspace', '')}"}
     # hypr acts on the lowercase address, so that is what the event names
-    if action == "move_window":
+    # Hyprland moves a window it pins to the workspace on screen, and posts
+    # movewindow for it when that is not where the window was
+    if action in ("move_window", "toggle_pin"):
         return {f"movewindow:{str(step.get('target', '')).lower()}"}
     if action == "close_window":
         return {f"closewindow:{str(step.get('target', '')).lower()}"}
-    return set()  # focus_window/fullscreen/floating cause only unwatched focus churn
+    return set()  # the rest cause only unwatched focus churn or scratchpad events
 
 
 def _step_may_switch_workspace(step: dict[str, Any]) -> bool:
@@ -3233,7 +4212,7 @@ def _step_may_switch_workspace(step: dict[str, Any]) -> bool:
     sequence's OWN doing, not a human takeover."""
     op, action = step.get("op"), step.get("action", "")
     if op == "hypr":
-        return action in ("workspace", "focus_window", "fullscreen")
+        return action in ("workspace", "focus_window", "fullscreen", "maximize")
     if op == "keyboard":
         return bool(step.get("window"))  # window= focuses the target first
     return op == "click_ui"  # click_ui always focuses its target window first
@@ -3400,6 +4379,65 @@ def _dispatch_step(step: dict[str, Any]) -> Any:
     return _SEQ_HANDLERS[checked["op"]](**params)
 
 
+# The closed value each step op takes, from the Literal types that make the
+# same values enums in the tools' schemas. A step is a plain dict inside
+# `steps`, so the SDK's enum check never reaches it.
+_SEQ_CLOSED: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pointer": ("action", get_args(PointerAction)),
+    "keyboard": ("action", get_args(KeyboardAction)),
+    "hypr": ("action", get_args(HyprAction)),
+    "wait_for": ("event", get_args(WaitEvent)),
+}
+
+
+def _step_problem(step: dict[str, Any]) -> str | None:
+    """Why a step cannot run whatever the desktop looks like, or None."""
+    op = step.get("op")
+    if op == "sleep":
+        return None  # its `ms` is checked with the step's other arguments
+    if not isinstance(op, str) or op not in _SEQ_HANDLERS:
+        return f"unknown step op {op!r}: {'|'.join([*_SEQ_HANDLERS, 'sleep'])}"
+    if op not in _SEQ_CLOSED:
+        return None
+    key, allowed = _SEQ_CLOSED[op]
+    if key not in step:
+        return f"a {op} step needs {key}: {'|'.join(allowed)}"
+    if step[key] not in allowed:
+        return f"unknown {key} {step[key]!r} for a {op} step: {'|'.join(allowed)}"
+    if op == "wait_for":
+        # the wait's own refusals (a match on an event with no fields), as
+        # _seq_wait_for reads the step
+        try:
+            _wait_names(step["event"], str(step.get("match", "")))
+        except ValueError as exc:
+            return str(exc)
+    if op == "hypr":
+        # hypr's refusal of a target on an action that acts on no window,
+        # then its other argument errors, as the tool checks them
+        workspace = str(step.get("workspace") or "").strip()
+        problem = _hypr_target_problem(step["action"], step.get("target"), workspace)
+        if problem is not None:
+            return problem
+        try:
+            _check_hypr_args(step["action"], workspace,
+                             {k: step.get(k) for k in ("x", "y", "width", "height")})
+        except ValueError as exc:
+            return str(exc)
+    return None
+
+
+def _check_steps(steps: list[dict[str, Any]]) -> None:
+    """Refuse an unknown op, or a missing or unknown action or event, in ANY
+    step before step 0 runs. Found only when its turn came, a typo in step 3
+    left steps 0 to 2 delivered. A step's own `then` is not checked:
+    _dispatch_step drops it, so refusing it would break calls that work.
+    A step that is not an object is left to _checked_step, which says so."""
+    for i, step in enumerate(steps):
+        problem = _step_problem(step) if isinstance(step, dict) else None
+        if problem is not None:
+            raise ValueError(f"step {i}: {problem}; nothing was done")
+
+
 def _unexpected(drained, expected_sigs, excuse=None):
     """Watched events that are neither caused by the prior step nor the one
     the next wait step will consume (`excuse`, at most one event: the wait
@@ -3415,6 +4453,7 @@ def _unexpected(drained, expected_sigs, excuse=None):
     return out
 
 
+
 def _seq_wait_for(
     stream: events.EventStream,
     backlog: list[tuple[str, dict[str, Any]]],
@@ -3428,11 +4467,9 @@ def _seq_wait_for(
     always 'time out'. Check the drained backlog first, then keep listening
     on the same connection."""
     event = step.get("event", "")
-    names = _WAIT_EVENTS.get(event)
-    if names is None:
-        raise ValueError(f"unknown event {event!r}: {'|'.join(_WAIT_EVENTS)}")
-    safety.touch(f"wait_for:{event}")
     needle = str(step.get("match", "")).lower()
+    names = _wait_names(event, needle)
+    safety.touch(f"wait_for:{event}")
     _require_finite(timeout_s=float(step.get("timeout_s", 10)))
     timeout_s = min(max(float(step.get("timeout_s", 10)), 1.0), 60.0, max(budget_left, 1.0))
 
@@ -3460,11 +4497,34 @@ def _seq_wait_for(
     return _opened(hit[0], hit[1])
 
 
+def _end_cut_hold() -> str:
+    """Release the button a sequence's `down` step left held when the run
+    stopped before its `up`, where the cursor stopped, and say so for the
+    head line. In the server the hold outlives the call, so the human's own
+    mouse would drag what the button holds until something released it; a
+    drag that fails on its path releases the same way (input.drag)."""
+    held = hinput.held_down()
+    if journal.dry_run():
+        hinput.rehearse_up()
+        return f"; would release the {held} button a down step held, where the cursor stopped"
+    try:
+        # checked right before it lands, as an up step's release is: a
+        # refused release lets go back where the down pressed
+        hinput.button_up(precheck=_point_checks(
+            None, None, held or "left", f"the release ({_release_refused(None)})", False))
+    except Exception as exc:
+        if hinput.held_down() is None:  # refused, and let go elsewhere instead
+            return f"; ending the {held} button's hold: {exc}"
+        return f'; the {held} button is still held ({exc}): pointer(action="up") releases it'
+    return f"; released the {held} button a down step held, where the cursor stopped"
+
+
+
 @journal.journaled("act")
 def sequence(
     steps: list[dict[str, Any]],
     stop_on_change: bool = True,
-    then: str = "desktop",
+    then: Then = "desktop",
     background: bool | None = None,
 ) -> list[Any] | str:
     """Run an ordered list of actions in ONE call, so a click/type/enter
@@ -3502,13 +4562,14 @@ def sequence(
 def _run_sequence(
     steps: list[dict[str, Any]], stop_on_change: bool, then: str, background: bool | None
 ) -> list[Any] | str:
-    safety.touch("sequence")
     _check_then(then)
+    safety.touch("sequence")
     _note_clients()  # what wait_for(window_open) counts as already there
     if not steps:
         raise ValueError("sequence needs at least one step")
     if len(steps) > _SEQ_MAX_STEPS:
         raise ValueError(f"sequence too long ({len(steps)} steps, max {_SEQ_MAX_STEPS})")
+    _check_steps(steps)
     checked = []
     for i, step in enumerate(steps):
         try:
@@ -3531,6 +4592,10 @@ def _run_sequence(
     excuse = None  # the event the coming wait step will consume (_step_wait_excuse)
     backlog: list[tuple[str, dict[str, Any]]] = []  # drained events a wait step may consume
     deadline = time.monotonic() + _SEQ_BUDGET
+    # a run that ends on a hold it made on purpose keeps it; one cut short
+    # releases what its own steps pressed (_end_cut_hold)
+    completed = False
+    hold = ""
     try:
         for i, step in enumerate(steps):
             if stream is not None and i > 0:
@@ -3591,11 +4656,11 @@ def _run_sequence(
                 elif step.get("op") == "wait_for" and stream is not None:
                     res = _seq_wait_for(stream, backlog, run, budget_left)
                 else:
-                    before_step = hinput.held_button()
+                    before_step = hinput.held_down()
                     try:
                         res = _dispatch_step(run)
                     finally:
-                        after_step = hinput.held_button()
+                        after_step = hinput.held_down()
                         if after_step is None:
                             pressed_here = None
                         elif after_step != before_step:
@@ -3620,7 +4685,14 @@ def _run_sequence(
                     ws = hyprctl.query("activeworkspace") or {}
                     if _same_workspace(ws, target_ws):
                         prev_expected |= _workspace_signatures(ws)
+        else:
+            completed = True
     finally:
+        # a hold from before the sequence is the caller's, and one a step of
+        # this run pressed again after releasing it is the run's own
+        held = hinput.held_down()
+        if not completed and held and held == pressed_here:
+            hold = _end_cut_hold()
         if stream is not None:
             # the last step can change the desktop too; a `then` observation
             # would show it, but report it explicitly so nothing is masked
@@ -3631,17 +4703,6 @@ def _run_sequence(
                     stopped = f"desktop changed ({names}) after the last step"
             stream.close()
 
-    held = hinput.held_button()
-    if stopped is not None and held and held == pressed_here:
-        # a step pressed a button and the step that would release it never
-        # ran: finish what was started rather than leave the human's
-        # pointer stuck down
-        if hinput.release_held():
-            _sync_cli_hold()
-            stopped += f"; released the {held} button a step had pressed"
-        else:
-            stopped += (f"; the {held} button a step pressed is still held (its release "
-                        "could not be sent): pointer action='up' releases it")
     ran = len(results)
     # each step already says DRY RUN, but the summary line is what gets
     # skimmed, and "all 4/4 steps ran" reads like four things happened.
@@ -3656,10 +4717,11 @@ def _run_sequence(
         head = f"sequence{tag}: all {ran}/{len(steps)} steps ran\n" + "\n".join(results)
     else:
         head = (
-            f"sequence{tag}: stopped after {ran}/{len(steps)} steps, {stopped}\n"
+            f"sequence{tag}: stopped after {ran}/{len(steps)} steps, {stopped}{hold}\n"
             + "\n".join(results)
         )
     return _acted(head, then, window=named[-1] if named else "", fallback=not named)
+
 
 
 # Read-only mode strips the seven acting tools, so the observation tools'
@@ -3668,7 +4730,10 @@ def _run_sequence(
 # here (wait_for) reference no acting tool and keep their docstring.
 _READONLY_DOCS = {
     "desktop": """Semantic desktop snapshot: monitors, workspaces, windows (address,
-    class, title, `at` + `size` in global coords), active window, cursor,
+    class, title, `at` + `size` in global coords, monitor, `stable_id`, and
+    where they apply `fullscreen`, `maximized`, `pinned`, `hidden`, `grouped`
+    tabs, `visible: false` when not drawn, `xwayland`, `tags`), active window,
+    cursor,
     and `layers`: launchers (wofi/rofi), bars, notification popups, and
     on-screen keyboards are NOT windows and appear only there, with a
     best-effort `kind` and global geometry you can screenshot by region. A
@@ -3690,9 +4755,9 @@ _READONLY_DOCS = {
     optional deliberate downscale, usually leave unset. `stable=true`
     waits (up to 2s) until two consecutive frames match, so a capture
     right after a change is not taken mid-animation; metadata gains
-    `stable`. Captures are fast JPEG by default; `lossless=true` returns
-    PNG for pixel-exact work. To inspect a small control closely, follow
-    with `zoom` at the estimated point.""",
+    `stable`. Captures are fast JPEG by default; `lossless=true` asks for
+    PNG (an inline image is still capped at its long-edge limit). To inspect
+    a small control closely, follow with `zoom` at the estimated point.""",
     "zoom": """Native-resolution re-capture around a point: the precision step of
     the coarse-to-fine loop. Screenshot first, estimate the target's global
     x,y, zoom there, and read the fine detail on the zoomed image (scale
@@ -3710,7 +4775,8 @@ _READONLY_DOCS = {
     menu items, ...); with a `name` that matches none of those, it keeps
     named elements in other roles that have an accessibility action (a web
     app's list row), with the action's name as `action`. Returns
-    [{role, name, x, y, clickable}]. Controls
+    [{role, name, x, y, clickable}], at most 60 per call: when more follow,
+    a last note gives the `offset` that reads the next 60. Controls
     that carry a CURRENT VALUE also report it: `value` (text typed into an
     entry, or a slider/spinner number), `percent` for a slider's position,
     `checked` for a box or toggle. Password fields never report contents,
@@ -3768,13 +4834,14 @@ _TITLES = {
     "wait_for": "Wait for a desktop event",
     "pointer": "Mouse",
     "keyboard": "Keyboard",
-    "click_ui": "Click a control by name",
+    "click_ui": "Click or set a control by name",
     "hypr": "Windows and workspaces",
     "launch": "Launch an app",
     "use_bind": "Run a keybind",
     "sequence": "Run several actions",
     "clipboard": "Clipboard",
 }
+
 
 
 def _compact(result: Any) -> Any:
@@ -3793,57 +4860,64 @@ def _compact(result: Any) -> Any:
     return result
 
 
-def _compact_results(fn: Callable[..., Any]) -> Callable[..., Any]:
-    # functools.wraps keeps the name, docstring and signature the SDK builds
-    # the tool's description and input schema from
-    @functools.wraps(fn)
-    def tool(*args: Any, **kwargs: Any) -> Any:
-        return _compact(fn(*args, **kwargs))
-
-    return tool
-
 
 # One tool call at a time. mcp 1 ran a plain function tool on the event loop,
 # so calls never overlapped; mcp 2 runs each on a worker thread, and two at
 # once would share the held keys, the seat baseline and the journal.
 _TOOL_LOCK = threading.Lock()
 
-
-def _one_at_a_time(fn: Callable[..., Any]) -> Callable[..., Any]:
-    @functools.wraps(fn)  # the SDK reads the signature and docstring through this
-    def call(*args: Any, **kwargs: Any) -> Any:
-        with _TOOL_LOCK:
-            return fn(*args, **kwargs)
-    return call
+# Every hypruse error class is a RuntimeError, and argument errors are
+# ValueErrors: those are refusals hypruse meant to make. Anything else is a
+# bug, and its traceback goes to stderr (the client's server log) as well.
+_ANTICIPATED = (RuntimeError, ValueError)
 
 
-def _explained(fn: Callable[..., Any], tool_error: type[Exception]) -> Callable[..., Any]:
-    """A tool whose failures reach the agent with their reason. mcp 1 put
-    any exception's text in the error result; mcp 2 does that only for its
-    own ToolError and answers anything else with a bare "Error executing
-    tool X", keeping the text in the server's log. Every hypruse refusal
-    says why and what to do instead (a trust layer, a missing bind, a
-    background limit), so each one is raised again as the SDK's ToolError
-    with the same text: what mcp 1 sent."""
-
-    @functools.wraps(fn)
-    def call(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return fn(*args, **kwargs)
-        except tool_error:
-            raise
-        except Exception as exc:
-            raise tool_error(str(exc) or type(exc).__name__) from exc
-
-    return call
-
-
-def _sdk_tool_error() -> type[Exception]:
+def _tool_error_class() -> type[Exception]:
+    """The SDK's ToolError, the one exception whose message the SDK hands
+    to the model. mcp 2 replaces any other with 'Error executing tool
+    <name>', which is how every refusal lost its reason there."""
     try:
         from mcp.server.mcpserver.exceptions import ToolError
     except ImportError:
         from mcp.server.fastmcp.exceptions import ToolError
     return ToolError
+
+
+def _one_at_a_time(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Every registered tool goes through this: one call at a time, a
+    refusal as the SDK's ToolError, and the result as one compact copy.
+    mcp 1 put any exception's text in the error result; mcp 2 does that only
+    for its own ToolError and answers anything else with a bare "Error
+    executing tool X". Every hypruse refusal says why and what to do instead
+    (a trust layer, a missing bind, a background limit), so each one is
+    raised again as ToolError with the same text; an unexpected exception
+    also gets its type name, and its traceback goes to stderr."""
+    tool_error = _tool_error_class()
+
+    @functools.wraps(fn)  # the SDK reads the signature and docstring through this
+    def call(*args: Any, **kwargs: Any) -> Any:
+        with _TOOL_LOCK:
+            try:
+                return _compact(fn(*args, **kwargs))
+            except tool_error:
+                raise
+            except Exception as exc:
+                # DryRunError is a RuntimeError, but its own message calls it
+                # a hypruse bug, so it is logged like one; the model still
+                # reads its message as is.
+                bug = not isinstance(exc, _ANTICIPATED)
+                if bug or isinstance(exc, journal.DryRunError):
+                    # a broken stderr must not cost the model the reason
+                    with contextlib.suppress(Exception):
+                        traceback.print_exc(file=sys.stderr)
+                reason = str(exc)
+                if bug:
+                    reason = f"{type(exc).__name__}: {reason}" if reason else type(exc).__name__
+                raise tool_error(reason or type(exc).__name__) from exc
+
+    return call
+
+
 
 
 def _server(**kwargs: Any) -> Any:
@@ -3857,6 +4931,7 @@ def _server(**kwargs: Any) -> Any:
     return MCPServer("hypruse", version=__version__, **kwargs)
 
 
+
 def build_app() -> Any:
     """The MCP application with the tools registered for this mode.
     Observation tools are annotated read-only and closed-world (they read
@@ -3867,21 +4942,18 @@ def build_app() -> Any:
     structured_output=False: the SDK otherwise derives an output schema
     from each return annotation and sends every result a second time as
     structuredContent, which for a screenshot is the whole base64 image
-    again, as text. The lock is outermost, so a call's result is compacted
-    and its failure explained while it still holds it."""
+    again, as text. Every tool goes through _one_at_a_time, whose lock is
+    outermost, so a call's result is compacted and its failure explained
+    while it still holds it."""
     from mcp.types import ToolAnnotations
 
     app_ = _server(instructions=_instructions)
-    tool_error = _sdk_tool_error()
-
-    def wrapped(fn: Callable[..., Any]) -> Callable[..., Any]:
-        return _one_at_a_time(_explained(_compact_results(fn), tool_error))
 
     for observe_tool in _OBSERVE_TOOLS:
         name = observe_tool.__name__
         app_.tool(annotations=ToolAnnotations(
             title=_TITLES[name], readOnlyHint=True, openWorldHint=False
-        ), structured_output=False)(wrapped(observe_tool))
+        ), structured_output=False)(_one_at_a_time(observe_tool))
     if not READONLY:
         acting = [pointer, keyboard, click_ui, hypr, launch, use_bind, sequence]
         if CLIPBOARD:
@@ -3890,7 +4962,7 @@ def build_app() -> Any:
             name = acting_tool.__name__
             app_.tool(annotations=ToolAnnotations(
                 title=_TITLES[name], readOnlyHint=False, destructiveHint=True
-            ), structured_output=False)(wrapped(acting_tool))
+            ), structured_output=False)(_one_at_a_time(acting_tool))
     return app_
 
 
@@ -3926,7 +4998,7 @@ def main() -> None:
         return
     session.ensure_session_env()
     safety.init()
-    safety.on_shutdown(_release_and_sync)  # kill switch mid-drag
+    safety.on_shutdown(hinput.release_held)  # kill switch mid-drag or mid-hold
     journal.start(__version__)  # HYPRUSE_JOURNAL: open the session record
     safety.on_shutdown(journal.stop)  # closed on the SIGTERM path too
     trust.init_marking(watch_reloads=True)  # HYPRUSE_MARK: the agent-owned border rule

@@ -9,10 +9,11 @@ against, `HYPRUSE_CONFINE=launched` refuses every action after the launch
 guard is a no-op until something remembered a seat), which is the one that
 fails OPEN and is why this module exists.
 
-The state is kept per compositor instance, one file each: window
+The state is keyed by the compositor instance, one file each: window
 addresses are heap pointers inside one Hyprland process, so anything
-remembered under another instance is meaningless there. Losing the file
-is safe in the other direction too: every consumer degrades to "nothing
+remembered under another instance is never read, and a verb against
+another instance never overwrites this one's file. Losing the file is
+safe in the other direction too: every consumer degrades to "nothing
 remembered", which is more refusal, not less.
 
 Verbs overlap (a background `wait_for` beside a `launch`), so a save is a
@@ -153,7 +154,7 @@ def _merge(current: dict[str, Any], mine: dict[str, Any]) -> dict[str, Any]:
     )
     flags = dict(current.get("flags") or {}) if isinstance(current.get("flags"), dict) else {}
     # only the flags this process changed: a long wait_for must not write
-    # back a held button or a window list another verb has since updated
+    # back a flag or a window list another verb has since updated
     old_flags = _restored.get("flags") or {}
     changed = {k: v for k, v in mine["flags"].items() if k not in old_flags or old_flags[k] != v}
     # the windows the agent has seen: a union, like the owned-set, so two
@@ -169,31 +170,6 @@ def _merge(current: dict[str, Any], mine: dict[str, Any]) -> dict[str, Any]:
         "marks": marks,
         "flags": flags,
     }
-
-
-def set_flags_in_file(values: dict[str, Any]) -> None:
-    """Set flags in this instance's state file, when there is one, in one
-    locked write, without loading the rest into this process. For the MCP server, which
-    keeps its own state in memory, so that a CLI verb run beside it (a
-    `pointer down`, `hypruse stop`) sees a hold the server made or ended.
-    Best effort, like save()."""
-    target = path()
-    if not target.exists():
-        return
-    with (
-        contextlib.suppress(OSError, TypeError, ValueError),
-        open(target.with_suffix(".lock"), "w") as guard,
-    ):
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        state = load()
-        if not state:
-            return
-        flags = state.get("flags") if isinstance(state.get("flags"), dict) else {}
-        state["flags"] = {**flags, **values}
-        state["updated"] = time.time()
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
-        tmp.replace(target)
 
 
 def save() -> None:

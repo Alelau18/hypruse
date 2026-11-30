@@ -10,8 +10,9 @@ tools this way). What this module adds is the shell contract:
              raw result as one line; a capture prints its file path and its
              coordinate metadata, never bytes
     stderr   one line on failure: `hypruse: error|refused|usage: <message>`
-    exit     0 delivered, 1 error, 2 usage, 3 refused by a trust layer or a
-             mode gate, 4 ran but produced no result (a timeout, no
+    exit     0 delivered, 1 error, 2 usage, 3 refused (a trust layer,
+             background mode, a mode gate, or an argument hypruse will not
+             send to Hyprland), 4 ran but produced no result (a timeout, no
              accessibility tree, an ambiguous name, a sequence that stopped)
 
 and the state a fresh process would otherwise lose (see cli_state).
@@ -23,6 +24,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import mimetypes
 import os
 import re
 import shlex
@@ -36,15 +38,19 @@ from hypruse import __version__, flags
 
 OBSERVE = ("desktop", "screenshot", "zoom", "ui", "marks", "binds", "wait_for")
 ACT = ("pointer", "keyboard", "click_ui", "hypr", "launch", "use_bind", "sequence")
-OWNER = ("doctor", "init", "stop", "journal", "replay", "skill")
+OWNER = ("doctor", "init", "stop", "journal", "replay", "skill", "a11y")
 ALIASES = {"click-ui": "click_ui", "use-bind": "use_bind", "wait-for": "wait_for"}
 THEN = ("none", "desktop", "ui", "screenshot")
 HYPR_ACTIONS = (
-    "workspace", "focus_window", "move_window", "close_window", "fullscreen", "toggle_floating",
+    "workspace", "focus_window", "move_window", "close_window", "fullscreen", "maximize",
+    "toggle_floating", "toggle_pin", "place_window", "resize_window", "center_window",
+    "toggle_special",
 )
 WAIT_EVENTS = (
     "window_open", "window_close", "workspace", "title_change",
     "layer_open", "layer_close", "urgent", "screencast",
+    "scratchpad", "fullscreen", "monitor_added", "monitor_removed", "keyboard_layout",
+    "config_reload",
 )
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_REFUSED, EXIT_NORESULT = 0, 1, 2, 3, 4
@@ -104,7 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
         v.add_argument("--stable", action="store_true", default=_S,
                        help="wait for the frame to settle first")
         v.add_argument("--lossless", action="store_true", default=_S, help="PNG instead of JPEG")
-        v.add_argument("--out", default=_S, metavar="PATH", help="move the capture to PATH")
+        v.add_argument("--out", default=_S, metavar="PATH",
+                       help="move the capture to PATH (a .png name captures PNG)")
 
     verb("desktop", "monitors, workspaces, windows, active window, cursor, layers")
 
@@ -129,6 +136,8 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--name", default=_S, metavar="TEXT", help="filter by accessible name")
     v.add_argument("--all", action="store_true", default=_S,
                    help="include controls that are not actionable (labels, panels)")
+    v.add_argument("--offset", type=int, default=_S, metavar="N",
+                   help="start at element N: a 'more follow' note names the next one")
 
     v = verb("marks", "the window with its controls numbered, plus the legend")
     v.add_argument("--window", default=_S, metavar="ADDR", help=_WIN)
@@ -154,12 +163,6 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--double", action="store_true", default=_S)
     a.add_argument("--hold-ms", dest="hold_ms", type=float, default=_S, metavar="MS",
                    help="keep the button down this long before releasing, up to 10000")
-    a = ps.add_parser("down", help="press a button at X Y (or at the cursor) and keep it held")
-    a.add_argument("coords", nargs="*", type=float, metavar="X Y")
-    a.add_argument("--button", choices=("left", "right", "middle"), default=_S)
-    a = ps.add_parser("up", help="release a button at X Y, or at the cursor")
-    a.add_argument("coords", nargs="*", type=float, metavar="X Y")
-    a.add_argument("--button", choices=("left", "right", "middle"), default=_S)
     a = ps.add_parser("drag", help="drag from X Y to TO_X TO_Y")
     a.add_argument("x", type=float)
     a.add_argument("y", type=float)
@@ -167,9 +170,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("to_y", type=float, metavar="TO_Y")
     a.add_argument("--button", choices=("left", "right", "middle"), default=_S)
     a.add_argument("--duration-ms", dest="duration_ms", type=float, default=_S, metavar="MS",
-                   help="how long the path takes, 0-5000, default 200")
+                   help="how long the path takes, 0-5000 (default: paced by its length)")
     a.add_argument("--steps", type=int, default=_S, metavar="N",
-                   help="moves along the path, 1-100, default 12")
+                   help="moves along the path, 1-100 (default: one per 10 px, at least 21)")
     a = ps.add_parser("scroll", help="scroll DY notches (positive: content down), DX sideways")
     a.add_argument("dy", type=float, metavar="DY")
     # no type=float here: argparse before 3.12.7 (gh-80259) runs an omitted
@@ -178,6 +181,18 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("dx", nargs="?", default=_S, metavar="DX")
     a.add_argument("--at", nargs=2, type=float, default=_S, metavar=("X", "Y"),
                    help="move there first")
+    ps.choices["click"].add_argument("--triple", action="store_true", default=_S)
+    for name in ("click", "drag", "scroll"):
+        ps.choices[name].add_argument(
+            "--mods", default=_S, metavar="MODS",
+            help="keys to hold through it: ctrl, shift, alt, super, joined with +")
+    # down and up exist so --help shows them, and so their refusal says what
+    # works instead (see normalize)
+    a = ps.add_parser("down", help="press and hold a button: in a sequence step only")
+    a.add_argument("coords", nargs="*", type=float, metavar="X Y")
+    a.add_argument("--button", choices=("left", "right", "middle"), default=_S)
+    a = ps.add_parser("up", help="release the held button: in a sequence step only")
+    a.add_argument("coords", nargs="*", type=float, metavar="X Y")
     for a in ps.choices.values():
         acting(a, auth=True)
         placement(a)
@@ -203,6 +218,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="pick among ambiguous candidates (0-based)")
     v.add_argument("--button", choices=("left", "right", "middle"), default=_S)
     v.add_argument("--double", action="store_true", default=_S)
+    sets = v.add_mutually_exclusive_group()
+    sets.add_argument("--value", type=float, default=_S, metavar="N",
+                      help="set a slider or spin button to N, in the units ui reports")
+    sets.add_argument("--text", default=_S, metavar="TEXT",
+                      help="replace a text field's whole contents; '-' reads stdin")
     acting(v, auth=True)
     placement(v)
 
@@ -223,6 +243,22 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("target", nargs="?", default=_S, metavar="ADDR")
     a = hs.add_parser("toggle_floating", help="toggle floating on ADDR (default: active)")
     a.add_argument("target", nargs="?", default=_S, metavar="ADDR")
+    a = hs.add_parser("maximize", help="toggle maximize on ADDR (default: active)")
+    a.add_argument("target", nargs="?", default=_S, metavar="ADDR")
+    a = hs.add_parser("toggle_pin", help="toggle pin on floating ADDR (default: active)")
+    a.add_argument("target", nargs="?", default=_S, metavar="ADDR")
+    a = hs.add_parser("place_window", help="move floating ADDR so its top-left is at X Y")
+    a.add_argument("target", metavar="ADDR")
+    a.add_argument("x", type=int, metavar="X")
+    a.add_argument("y", type=int, metavar="Y")
+    a = hs.add_parser("resize_window", help="resize floating ADDR to W by H")
+    a.add_argument("target", metavar="ADDR")
+    a.add_argument("width", type=int, metavar="W")
+    a.add_argument("height", type=int, metavar="H")
+    a = hs.add_parser("center_window", help="center floating ADDR on its monitor")
+    a.add_argument("target", metavar="ADDR")
+    a = hs.add_parser("toggle_special", help="show or hide scratchpad NAME (default: special)")
+    a.add_argument("workspace", nargs="?", default=_S, metavar="NAME")
     for a in hs.choices.values():
         acting(a)
 
@@ -260,6 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--yes", action="store_true")
     v.add_argument("--skill", action="store_true", help="also install the agent skill")
     sub.add_parser("stop", help="emergency stop of a running server")
+    v = sub.add_parser("a11y", help="the session-wide accessibility switch")
+    v.add_argument("state", nargs="?", choices=("status", "on", "off"), default="status")
     sub.add_parser("serve", help="run the MCP stdio server (same as no arguments)")
     return p
 
@@ -301,6 +339,37 @@ def _steps(arg: str) -> list[dict[str, Any]]:
     return steps
 
 
+# the image format a capture file name asks for, by its suffix
+_FORMAT_OF = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg"}
+
+
+def _out_format(out_path: str) -> str | None:
+    """The format an --out name asks for: png or jpeg, "" for a name of
+    another image format, None for a directory or a name that is not an
+    image's."""
+    dest = Path(out_path).expanduser()
+    if dest.is_dir():
+        return None
+    if dest.suffix.lower() in _FORMAT_OF:
+        return _FORMAT_OF[dest.suffix.lower()]
+    return "" if (mimetypes.guess_type(dest.name)[0] or "").startswith("image/") else None
+
+
+def _held_at_end(steps: list[dict[str, Any]]) -> str | None:
+    """The button a sequence's pointer down steps leave held once every
+    step has run, or None. A run cut short releases its own hold (the
+    sequence tool's _end_cut_hold)."""
+    held = None
+    for step in steps:
+        if step.get("op") != "pointer":
+            continue
+        if step.get("action") == "down":
+            held = str(step.get("button") or "left")
+        elif step.get("action") == "up":
+            held = None
+    return held
+
+
 def normalize(verb: str, ns: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
     """The tool's keyword arguments, built only from what the caller passed
     (so the journal records the call as asked), plus the shell-side options
@@ -311,6 +380,18 @@ def normalize(verb: str, ns: argparse.Namespace) -> tuple[dict[str, Any], dict[s
         "out_path": d.pop("out", None),
         "dry_run": bool(d.pop("dry_run", False)),
     }
+    if opts["out_path"] and verb in ("screenshot", "zoom", "marks"):
+        # a file's name says its format, so a capture never lands under
+        # another format's name (_move_capture checks what came back)
+        want = _out_format(opts["out_path"])
+        if want == "":
+            raise Usage(f"--out {opts['out_path']}: a capture is PNG or JPEG, so name the "
+                        "file .png or .jpg")
+        if want == "jpeg" and d.get("lossless"):
+            raise Usage("--lossless captures PNG, and --out names a JPEG file: drop "
+                        "--lossless, or name the file .png")
+        if want == "png" and verb != "marks":
+            d["lossless"] = True  # the name asks for PNG, so capture PNG
     if verb == "ui":
         if d.pop("all", False):
             d["actionable"] = False
@@ -318,12 +399,20 @@ def normalize(verb: str, ns: argparse.Namespace) -> tuple[dict[str, Any], dict[s
         if "timeout" in d:
             d["timeout_s"] = d.pop("timeout")
     elif verb == "pointer":
-        if d["action"] in ("click", "down", "up"):
+        if d["action"] in ("down", "up"):
+            # a verb's process ends with its call, and both hypruse's exit
+            # cleanup and Hyprland (when the process's virtual pointer goes
+            # away) release a held button then, so a hold cannot span verbs
+            raise Usage(
+                f"pointer {d['action']} holds a button across calls, which one shell verb "
+                "cannot do: put down, the moves and up in one `hypruse sequence`"
+            )
+        if d["action"] == "click":
             coords = d.pop("coords")
             if len(coords) == 2:
                 d["x"], d["y"] = coords
             elif coords:
-                raise Usage(f"{d['action']} takes X Y, or nothing to act at the cursor")
+                raise Usage("click takes X Y, or nothing to click at the cursor")
         elif d["action"] == "scroll":
             d["scroll_dy"] = d.pop("dy")
             if "dx" in d:
@@ -351,6 +440,8 @@ def normalize(verb: str, ns: argparse.Namespace) -> tuple[dict[str, Any], dict[s
     elif verb == "click_ui":
         if ("name" in d) == ("mark" in d):
             raise Usage("pass NAME or --mark N, not both, not neither")
+        if "text" in d:
+            d["text"] = _stdin_text(d["text"])
     elif verb == "launch":
         words = d.pop("command")
         d["command"] = words[0] if len(words) == 1 else shlex.join(words)
@@ -358,6 +449,16 @@ def normalize(verb: str, ns: argparse.Namespace) -> tuple[dict[str, Any], dict[s
             d["wait_s"] = d.pop("wait")
     elif verb == "sequence":
         d["steps"] = _steps(d["steps"])
+        held = _held_at_end(d["steps"])
+        if held:
+            # the hold would end with the process, released by its exit
+            # cleanup wherever the cursor is then, after a reply that said
+            # every step ran
+            raise Usage(
+                f"the steps end with the {held} button held by a down step, and a shell verb "
+                "releases it when its process exits, wherever the cursor is then: end the "
+                'steps with {"op": "pointer", "action": "up"}'
+            )
         if d.pop("no_stop", False):
             d["stop_on_change"] = False
     elif verb == "clipboard" and "text" in d:
@@ -444,12 +545,8 @@ def run(tool: str, kwargs: dict[str, Any], *, json_out: bool = False,
     journal.set_source("cli")
     journal.start(__version__, source="cli")
     cli_state.restore()
-    # a `pointer down` outlives its process: adopt it, and where it pressed,
-    # so this verb's SIGTERM cleanup releases it and a `pointer up` here
-    # clears it (or, refused, releases it back there)
-    hinput.restore_held(cli_state.flag("held_button"), cli_state.flag("held_at"))
-    # and the windows the agent has seen, which wait_for(window_open)
-    # needs to tell a window that opened since the last action
+    # the windows the agent has seen, which wait_for(window_open) needs to
+    # tell a window that opened since the last action
     server.restore_known_clients(cli_state.flag("known_clients"))
     if tool == "launch" and trust.marking_on() and (
         hyprctl.provider() == hyprctl.LUA or not cli_state.flag("marking_installed")
@@ -462,15 +559,13 @@ def run(tool: str, kwargs: dict[str, Any], *, json_out: bool = False,
         cli_state.set_flag("marking_installed", True)
     try:
         result = getattr(server, tool)(**kwargs)
-    except trust.TrustError as exc:
+    except (trust.TrustError, hyprctl.RequestRefused) as exc:
         return _fail("refused", str(exc), EXIT_REFUSED)
     except (ValueError, TypeError) as exc:
         return _fail("error", str(exc), EXIT_ERROR)
     except Exception as exc:  # IPC, capture, a11y, wire: one line, not a traceback
         return _fail("error", f"{type(exc).__name__}: {exc}", EXIT_ERROR)
     finally:
-        cli_state.set_flag("held_button", hinput.held_button())
-        cli_state.set_flag("held_at", hinput.held_at())
         cli_state.set_flag("known_clients", server.known_clients_state())
         cli_state.save()
         if lock is not None:
@@ -530,6 +625,10 @@ def _plain(result: Any) -> Any:
     return result
 
 
+class _FormatMismatch(Exception):
+    """The capture's format is not the one its --out name says."""
+
+
 def _move_capture(result: Any, out_path: str) -> Any:
     """Honor --out: the capture block's file moves and its metadata follows."""
     if not (isinstance(result, list) and result and _is_block(result[0])):
@@ -544,6 +643,15 @@ def _move_capture(result: Any, out_path: str) -> Any:
                 dest = Path(out_path).expanduser()
                 if dest.is_dir():
                     dest = dest / Path(meta["path"]).name
+                want, got = _FORMAT_OF.get(dest.suffix.lower()), meta.get("format")
+                if want and want != got:
+                    # a lossless capture falls back to JPEG when a PNG would
+                    # not fit, and marks captures JPEG
+                    raise _FormatMismatch(
+                        f"the capture is {str(got).upper()}, not the {want.upper()} the name "
+                        f"{dest.name} says, so it stays where it is; name the file "
+                        f".{'jpg' if got == 'jpeg' else got}"
+                    )
                 shutil.move(meta["path"], dest)
                 meta["path"] = str(dest)
                 block.text = json.dumps(meta)
@@ -563,11 +671,14 @@ def exit_for(tool: str, result: Any) -> int:
                 return EXIT_NORESULT
             return EXIT_ERROR if result.startswith("event socket unavailable") else EXIT_OK
         if tool == "launch":
-            return EXIT_NORESULT if result.startswith("launched, but no new window") else EXIT_OK
+            # launch's timeout reply, which starts with this; a command's own
+            # text with the phrase in it does not
+            return EXIT_NORESULT if result.startswith("no new window appeared within ") else EXIT_OK
         if tool in ("ui", "marks"):
             return EXIT_NORESULT  # no tree, no matching elements, or the read failed
         if tool == "click_ui":  # a plain string is either the click, or why there was none
-            delivered = result.startswith(("clicked ", "pressed ", "focused "))
+            delivered = result.startswith(("clicked ", "pressed ", "focused ", "set ",
+                                           "replaced "))
             return EXIT_OK if delivered else EXIT_NORESULT
         if tool == "sequence" and ": stopped after" in result.split("\n", 1)[0]:
             return EXIT_NORESULT
@@ -586,7 +697,7 @@ def emit(tool: str, result: Any, *, json_out: bool = False, out_path: str | None
     if out_path:
         try:
             result = _move_capture(result, out_path)
-        except OSError as exc:
+        except (OSError, _FormatMismatch) as exc:
             # the capture itself succeeded and still sits in the runtime dir
             print(render(tool, result))
             return _fail("error", f"cannot move the capture to {out_path}: {exc}", EXIT_ERROR)
@@ -733,9 +844,19 @@ def _render_desktop(snap: dict[str, Any]) -> str:
         at, size = c.get("at") or [None, None], c.get("size") or [None, None]
         line = (f"win {c.get('address')} ws {_ws(c.get('workspace'))} {_safe(c.get('class', ''))} "
                 f"{_q(c.get('title', ''))} at {at[0]},{at[1]} {size[0]}x{size[1]}")
-        for flag in ("floating", "xwayland", "fullscreen", "pinned", "hidden"):
+        for flag in ("floating", "fullscreen", "maximized", "hidden", "pinned", "xwayland"):
             if c.get(flag):
                 line += f" {flag}"
+        if c.get("visible") is False:
+            line += " not-drawn"
+        if c.get("grouped"):
+            line += f" group {','.join(_safe(a) for a in c['grouped'])}"
+        if c.get("tags"):
+            line += f" tags {','.join(_safe(t) for t in c['tags'])}"
+        if c.get("monitor"):
+            line += f" on {_safe(c['monitor'])}"
+        if c.get("stable_id"):
+            line += f" id {_safe(c['stable_id'])}"
         lines.append(line)
     lines.append(f"active {snap.get('active_window')}")
     cur = snap.get("cursor")
@@ -778,6 +899,8 @@ def main(argv: list[str]) -> int:
             return cli.doctor()
         if verb == "init":
             return cli.init(assume_yes=ns.yes, install_skill=ns.skill)
+        if verb == "a11y":
+            return cli.a11y_cmd(ns.state)
         return cli.stop()
     try:
         kwargs, opts = normalize(verb, ns)

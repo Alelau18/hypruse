@@ -111,6 +111,8 @@ def test_hypr_targetless_fullscreen_honors_seat_guard(monkeypatch):
     # would hit the wrong window, so the seat guard must refuse
     monkeypatch.setenv("HYPRUSE_STRICT", "1")
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: None)
+    # a targeted fullscreen on hyprlang focuses and toggles in one batch
+    monkeypatch.setattr(srv.hyprctl, "focus_and_fullscreen", lambda *a, **k: None)
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
     # seat baseline says cursor (1,1)/active 0xa; now it reads (9,9)/0xb -> moved
     srv.trust._seat.update(cursor=(1, 1), active="0xa")
@@ -199,7 +201,23 @@ def test_pointer_drag_passes_its_pace_through(monkeypatch):
     srv.pointer("drag", x=1, y=2, to_x=3, to_y=4, duration_ms=500, steps=25)
     ((args, kwargs),) = seen
     assert callable(kwargs.pop("drop_check")) and callable(kwargs.pop("press_check"))
-    assert (args, kwargs) == ((1, 2, 3, 4), {"button": "left", "duration_ms": 500, "steps": 25})
+    assert (args, kwargs) == ((1, 2, 3, 4), {"button": "left", "duration_ms": 500, "steps": 25,
+                                             "mods": []})
+
+
+def test_pointer_drag_does_not_claim_the_drop(monkeypatch):
+    # hypruse sends the press, the path and the release, but only the app
+    # knows whether it took the drop: hyprmasq's benchmark saw "drag ok"
+    # from Firefox's drag board while no label had moved
+    _pointer_wired(monkeypatch, lambda x, y: None)
+    monkeypatch.setattr(srv.hyprctl, "cursor_pos", lambda: (700, 400))
+    out = srv.pointer("drag", x=600, y=350, to_x=700, to_y=400)
+    assert "drag ok" not in out
+    assert out.startswith(
+        "drag sent, not verified: left pressed at (600, 350), moved to (700, 400) "
+        "and released; cursor now at (700, 400); "
+    )
+    assert "check it with then='screenshot' or 'ui'" in out
 
 
 def test_pointer_click_is_silent_without_a_covering_layer(monkeypatch):
@@ -484,17 +502,20 @@ def test_a_foreground_screenshot_says_it_is_the_humans_monitor(monkeypatch):
     assert all(kw["extra"]["view"].startswith("the focused monitor") for kw in seen)
 
 
-def test_fullscreen_of_a_target_needs_the_focus_to_have_landed(monkeypatch):
-    # V55/V67: fullscreen acts on the focused window, which is checked now
+@pytest.mark.parametrize("action", ["fullscreen", "maximize"])
+def test_fullscreen_of_a_target_needs_the_focus_to_have_landed(monkeypatch, action):
+    # V55/V67: on a hyprland.conf session fullscreen acts on the focused
+    # window, so the target's focus is checked before the toggle is sent
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
     sent = []
     monkeypatch.setattr(srv.hyprctl, "dispatch", lambda *a: sent.append(a))
+    monkeypatch.setattr(srv.hyprctl, "_run", lambda *a: sent.append(a) or "ok\n\n\nok")
     monkeypatch.setattr(srv.hyprctl, "query",
                         lambda cmd: [{"address": "0xabc"}] if cmd == "clients"
                         else {"address": "0xother"})
     with pytest.raises(srv.trust.TrustError, match="did not move to 0xabc"):
-        srv.hypr("fullscreen", target="0xabc")
-    assert ("fullscreen", "0") not in sent
+        srv.hypr(action, target="0xabc")
+    assert sent == [("focuswindow", "address:0xabc")]  # no batch, no toggle
 
 
 # V56: an action on "the active window" acted on whatever had the focus when
@@ -581,6 +602,9 @@ def test_a_focus_stolen_while_typing_refuses_the_next_windowless_key(monkeypatch
     monkeypatch.setattr(srv.trust, "guard_keyboard_layer", lambda *a: "")
     monkeypatch.setattr(srv.trust, "guard_session_lock", lambda *a: "")
     monkeypatch.setattr(srv.hinput, "type_text", lambda t: now.update(active=popup))
+    # keys on the human's screen through wtype, as for a key the layout lacks
+    monkeypatch.setattr(srv, "_wayland_chords", lambda *a: None)
+    monkeypatch.setattr(srv.hinput, "check_wtype_binds", lambda *a, **k: None)
     pressed = []
     monkeypatch.setattr(srv.hinput, "key_combo", pressed.append)
     srv.trust._seat.update(cursor=(5, 5), active=srv.hyprctl.window_key(mine))
@@ -620,7 +644,7 @@ def strict_seat(monkeypatch):
 
 
 def _click_lands(now, monkeypatch, cursor, active):
-    def click(x, y, button="left", double=False, hold_ms=0, precheck=None):
+    def click(x, y, button="left", double=False, hold_ms=0, precheck=None, **_):
         now["cursor"], now["active"] = cursor, active
     monkeypatch.setattr(srv.hinput, "click", click)
 
@@ -644,6 +668,9 @@ def test_a_typed_steal_still_refuses_with_a_fused_screenshot(strict_seat, monkey
     # the call warned, so the next windowless key went to the popup
     popup = dict(OTHER, address="0xp", stableId="9", pid=66, **{"class": "popup"})
     monkeypatch.setattr(srv.hinput, "type_text", lambda t: strict_seat.update(active=popup))
+    # keys on the human's screen through wtype, as for a key the layout lacks
+    monkeypatch.setattr(srv, "_wayland_chords", lambda *a: None)
+    monkeypatch.setattr(srv.hinput, "check_wtype_binds", lambda *a, **k: None)
     monkeypatch.setattr(srv, "_grab_env", lambda *a, **k: (b"IMG", {}))
     monkeypatch.setattr(srv, "_package", lambda data, meta: [TextContent(type="text", text="I")])
     pressed = []

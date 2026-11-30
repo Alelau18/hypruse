@@ -182,3 +182,22 @@ def test_a_lua_bind_is_refused_under_confinement(fake_lua_binds, monkeypatch):
     with pytest.raises(server.trust.TrustError, match="cannot be confined"):
         server.use_bind("super+l")
     assert ran == []
+
+
+def test_use_bind_runs_a_hyprland_0_57_lua_bind_end_to_end(monkeypatch):
+    # through the real parser: binds() reads query("binds"), and 0.57 reports
+    # a dispatcher object for the bind, which runs as pressing it would
+    import json
+    from pathlib import Path
+
+    raw = json.loads(
+        (Path(__file__).parent / "fixtures" / "hyprctl-binds-0.57.1.json").read_text()
+    )
+    monkeypatch.setattr(hyprctl, "query", lambda what: raw if what == "binds" else {})
+    dispatched, ran = [], []
+    monkeypatch.setattr(hyprctl, "dispatch", lambda *a: dispatched.append(a))
+    monkeypatch.setattr(
+        hyprctl, "run_lua_bind",
+        lambda combo, expect=None: ran.append(combo) or ("HL.Dispatcher(close)", ""))
+    server.use_bind("SUPER+Q")
+    assert ran and dispatched == []

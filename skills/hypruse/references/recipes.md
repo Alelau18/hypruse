@@ -157,10 +157,9 @@ hypruse wait_for window_open --match btop --timeout 10
 # openwindow address=0x55a44c0a9100 workspace=7 class=btop title="btop"
 ```
 
-The `openwindow` line is the verification. `SUPER+F` above is a `lua` bind:
-`use_bind SUPER+F` exits 1 with an explanation, because a Lua closure cannot
-be called from outside; read its description and do the same thing with
-`hypr` or `launch`. If the launcher is not what you need after all, leave it
+The `openwindow` line is the verification. `SUPER+F` above is a `lua` bind,
+which `use_bind SUPER+F` runs like any other: hypruse calls the bound Lua
+function in the compositor. If the launcher is not what you need after all, leave it
 with `hypruse keyboard key esc` (no `--window`) and confirm with
 `hypruse wait_for layer_close --match wofi --timeout 5`.
 
@@ -272,7 +271,8 @@ Correct handling, in order:
 The same rule holds for every refusal text: an authentication dialog
 (`hyprpolkitagent is a system authentication dialog; refusing to drive it`, or
 `the authentication prompt 'omarchy-polkit' holds the keyboard` for a prompt
-the shell draws as a layer),
+the shell draws as a layer; an open Noctalia panel is refused the same way,
+since Noctalia draws its prompt on the same layer as its other panels),
 a password field, a locked session, a launcher holding the keyboard grab, and
 read-only mode. Only the strict-mode seat refusal carries its own retry (see
 Troubleshooting). When branching in a script, branch on the exit code, not on
@@ -383,11 +383,11 @@ This is the one refusal with a built-in retry: run `hypruse desktop` (or
 refuses again, the human is using the desktop: stop and ask.
 
 **Timeouts (exit 4).** `wait_for` prints `timeout: no matching ... event
-within 10s`; `launch` prints `launched, but no new window appeared within
-8s...`; `sequence` prints `time budget (30s) reached before step N`. First
+within 10s`; `launch` prints `no new window appeared within 8s...`;
+`sequence` prints `time budget (30s) reached before step N`. First
 check `desktop`: the thing may already have happened before the wait
-subscribed (`already:` covers only filtered `window_close`, `workspace` and
-`layer_open`), or the app may have opened on its own workspace. Then raise
+subscribed (`already:` covers only filtered `window_open`, `window_close`,
+`workspace`, `layer_open` and `scratchpad`), or the app may have opened on its own workspace. Then raise
 `--timeout` (max 60) or `--wait` (max 30). Every verb returns inside 60 s,
 under the shell's 120 s limit, so never wrap hypruse in a sleep loop, and
 never re-run an acting verb "because it timed out" without checking whether

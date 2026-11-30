@@ -6,15 +6,17 @@ separate, human-supervised script (scripts/e2e_input.py) because it
 takes over the shared cursor/keyboard for a few seconds.
 """
 
+import json
 import os
 
 import pytest
 
 from hypruse import hyprctl, screenshot, wire
-
-# bound at import time, so conftest's autouse stubs do not hide them
 from hypruse.hyprctl import batch_query as real_batch_query  # noqa: E402
 from hypruse.hyprctl import query as real_query  # noqa: E402
+
+# bound at import time, so conftest's autouse stubs do not hide them
+from hypruse.hyprctl import socket_path as realsocket_path  # noqa: E402
 from hypruse.trust import _compositor_locked as real_compositor_locked  # noqa: E402
 from hypruse.trust import session_locked as real_session_locked  # noqa: E402
 
@@ -30,6 +32,15 @@ def live_batch_query(monkeypatch):
     """The real batch query: conftest makes it fail for unit tests."""
     monkeypatch.setattr(hyprctl, "batch_query", real_batch_query)
     monkeypatch.setattr(hyprctl, "query", real_query)
+    monkeypatch.setattr(hyprctl, "socket_path", realsocket_path)
+
+
+@needs_hyprland
+def test_the_socket_and_the_binary_give_the_same_answer(monkeypatch):
+    assert realsocket_path() is not None  # a live session has its request socket
+    over_socket = json.loads(hyprctl._run("-j", "version"))
+    monkeypatch.setattr(hyprctl, "socket_path", lambda: None)
+    assert json.loads(hyprctl._run("-j", "version")) == over_socket
 
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"

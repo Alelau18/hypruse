@@ -8,6 +8,7 @@ from hypruse import hyprctl
 # bound at import time: conftest makes the module attribute fail by default
 from hypruse.hyprctl import batch_query as real_batch_query  # noqa: E402
 from hypruse.hyprctl import query as real_query  # noqa: E402
+from hypruse.hyprctl import socket_path as real_socket_path  # noqa: E402
 
 FIX = json.loads((Path(__file__).parent / "fixtures" / "desktop.json").read_text())
 
@@ -297,6 +298,28 @@ LUA_FORMS = [
      'hl.dsp.window.float({ action = "toggle" })'),
     (("tagwindow", "+hypruse-owned", "address:0xabc"),
      'hl.dsp.window.tag({ tag = "+hypruse-owned", window = "address:0xabc" })'),
+    (("fullscreen", "1"),
+     'hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" })'),
+    # window= toggles that window and focuses nothing (hlWindowFullscreen
+    # reads it into the dispatcher's window upvalue, 0.56 and 0.57 alike)
+    (("fullscreen", "1", "address:0xabc"),
+     'hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle", '
+     'window = "address:0xabc" })'),
+    (("fullscreen", "0", "address:0xabc"),
+     'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle", '
+     'window = "address:0xabc" })'),
+    (("pin", "address:0xabc"),
+     'hl.dsp.window.pin({ action = "toggle", window = "address:0xabc" })'),
+    (("pin",),
+     'hl.dsp.window.pin({ action = "toggle" })'),
+    (("movewindowpixel", "exact 560 240,address:0xabc"),
+     'hl.dsp.window.move({ x = 560, y = 240, window = "address:0xabc" })'),
+    (("movewindowpixel", "exact -1280 0,address:0xabc"),
+     'hl.dsp.window.move({ x = -1280, y = 0, window = "address:0xabc" })'),
+    (("resizewindowpixel", "exact 1000 700,address:0xabc"),
+     'hl.dsp.window.resize({ x = 1000, y = 700, window = "address:0xabc" })'),
+    (("togglespecialworkspace", "term"),
+     'hl.dsp.workspace.toggle_special("term")'),
 ]
 
 
@@ -325,6 +348,85 @@ def test_move_to_workspace_without_a_window_targets_the_focused_one(monkeypatch)
     seen = _argv(monkeypatch, hyprctl.LUA)
     hyprctl.dispatch("movetoworkspacesilent", "3")
     assert seen == [('dispatch', 'hl.dsp.window.move({ workspace = "3", follow = false })')]
+
+
+def test_a_window_is_never_sent_to_the_legacy_fullscreen(monkeypatch):
+    # the hyprlang fullscreen dispatcher has no window argument: it reads
+    # the second word as set or unset, does nothing on anything else, and
+    # answers ok (DispatcherTranslator.cpp), so the toggle would be claimed
+    seen = _argv(monkeypatch, hyprctl.HYPRLANG)
+    with pytest.raises(hyprctl.RequestRefused, match="focused window"):
+        hyprctl.dispatch("fullscreen", "1", "address:0xabc")
+    assert seen == []
+
+
+def test_a_manager_change_does_not_carry_a_window_into_the_legacy_fullscreen(monkeypatch):
+    seen = []
+    monkeypatch.setattr(hyprctl, "_provider", hyprctl.LUA)
+
+    def run(*args):
+        seen.append(args)
+        if args == ("-j", "status"):
+            return STATUS_HYPRLANG
+        raise hyprctl.HyprctlError("error: unexpected symbol near 'hl'")
+
+    monkeypatch.setattr(hyprctl, "_run", run)
+    with pytest.raises(hyprctl.RequestRefused):
+        hyprctl.dispatch("fullscreen", "1", "address:0xabc")
+    assert seen == [
+        ("dispatch", 'hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle", '
+                     'window = "address:0xabc" })'),
+        ("-j", "status"),
+    ]  # the retry in the legacy language was refused, not sent
+
+
+@pytest.mark.parametrize(("provider", "focus", "spec"), [
+    (hyprctl.HYPRLANG, ("dispatch", "focuswindow", "address:0xabc"),
+     "dispatch focuswindow address:0xabc ; dispatch fullscreen 1"),
+    (hyprctl.LUA, ("dispatch", 'hl.dsp.focus({ window = "address:0xabc" })'),
+     'dispatch hl.dsp.focus({ window = "address:0xabc" }) ; '
+     'dispatch hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle" })'),
+])
+def test_focus_and_fullscreen_is_one_batch(monkeypatch, provider, focus, spec):
+    # the toggle and its focus go in one request, run inside one event-loop
+    # step: the human's own input cannot land between them. A focus of its
+    # own goes first, so a window that cannot be focused stops the call
+    seen = []
+    monkeypatch.setattr(hyprctl, "_provider", provider)
+    monkeypatch.setattr(hyprctl, "_run",
+                        lambda *a: seen.append(a) or ("ok" if a[0] == "dispatch" else "ok\n\n\nok"))
+    hyprctl.focus_and_fullscreen("address:0xabc", "1")
+    assert seen == [focus, ("--batch", spec)]
+
+
+def test_focus_and_fullscreen_toggles_nothing_when_the_focus_fails(monkeypatch):
+    # a batch runs every command, so a target closed in between would have
+    # left the toggle on the human's focused window, as 0.16.0's two
+    # requests never did
+    seen = []
+
+    def run(*a):
+        seen.append(a)
+        return "No such window found" if a[0] == "dispatch" else "{}"
+
+    monkeypatch.setattr(hyprctl, "_run", run)
+    with pytest.raises(hyprctl.HyprctlError, match="focuswindow address:0xabc: No such window"):
+        hyprctl.focus_and_fullscreen("address:0xabc", "1")
+    assert seen[0] == ("dispatch", "focuswindow", "address:0xabc")
+    assert not [a for a in seen if a[0] == "--batch" or "fullscreen" in " ".join(a)]
+
+
+@pytest.mark.parametrize(("reply", "error"), [
+    # a batch runs every command: an unfocused target leaves the toggle on
+    # whatever window has the focus, and the error has to say so
+    ("Window not found\n\n\nok", "did not focus address:0xabc.*the focused window"),
+    ("ok\n\n\nerror: no window", "error: no window"),
+    ("", "no answer"),
+])
+def test_focus_and_fullscreen_raises_unless_both_answers_are_ok(monkeypatch, reply, error):
+    monkeypatch.setattr(hyprctl, "_run", lambda *a: "ok" if a[0] == "dispatch" else reply)
+    with pytest.raises(hyprctl.HyprctlError, match=error):
+        hyprctl.focus_and_fullscreen("address:0xabc", "1")
 
 
 def test_lua_dispatch_refuses_a_dispatcher_it_cannot_translate():
@@ -614,12 +716,17 @@ def test_layout_group_is_the_first_of_one_when_unknown(monkeypatch):
     assert hyprctl.layout_group() == (0, 1)
 
 
-def test_window_flags_appear_only_when_true():
+def test_window_flags_appear_only_when_they_apply():
     base = {"address": "0xa", "class": "wine", "title": "t", "at": [0, 0], "size": [1, 1]}
-    assert not {"xwayland", "fullscreen", "pinned", "hidden"} & set(hyprctl._window(dict(
-        base, xwayland=False, fullscreen=0, pinned=False, hidden=False, visible=True)))
+    assert not {"xwayland", "fullscreen", "maximized", "pinned", "hidden", "visible"} & set(
+        hyprctl._window(dict(base, xwayland=False, fullscreen=0, pinned=False, hidden=False,
+                             visible=True)))
     win = hyprctl._window(dict(base, xwayland=True, fullscreen=2, pinned=True, visible=False))
-    assert (win["xwayland"], win["fullscreen"], win["pinned"], win["hidden"]) == (True,) * 4
+    assert (win["xwayland"], win["fullscreen"], win["pinned"]) == (True,) * 3
+    # an undrawn group tab on 0.56+ reads visible: false; hidden is the
+    # older releases' own flag
+    assert win["visible"] is False and "hidden" not in win
+    assert hyprctl._window(dict(base, hidden=True))["hidden"] is True
 
 
 def test_a_sleeping_monitor_says_dpms_off():
@@ -677,6 +784,7 @@ def hyprland(monkeypatch):
     base = Path(tempfile.mkdtemp(prefix="hu", dir="/tmp"))  # a UNIX socket path is short
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(base))
     monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "SIG")
+    monkeypatch.setattr(hyprctl, "socket_path", real_socket_path)
     fake = FakeHyprland(base)
     yield fake
     fake.close()
@@ -749,6 +857,7 @@ def test_a_reply_that_is_not_utf8_is_still_read(hyprland):
 
 
 def test_no_compositor_is_a_hyprctl_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(hyprctl, "socket_path", real_socket_path)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "nope")
     with pytest.raises(hyprctl.HyprctlError, match="cannot reach Hyprland"):
@@ -766,3 +875,134 @@ def test_a_request_starts_with_one_of_hypruses_own_command_words(hyprland):
     with pytest.raises(hyprctl.HyprctlError):
         real_batch_query(["clients; dispatch exec x"])
     assert hyprland.requests == []
+
+
+# One client as Hyprland 0.57.1 reports it (`hyprctl -j clients` on the
+# owner's desktop), trimmed to the fields _window reads and their neighbours,
+# and two monitors carrying the `id` a client's `monitor` refers to.
+CLIENT_0571 = {
+    "address": "0x55d0c2a1b2c0", "mapped": True, "hidden": False, "visible": True,
+    "acceptsInput": True, "at": [10, 45], "size": [940, 1025],
+    "workspace": {"id": 2, "name": "2"}, "floating": False, "monitor": 1,
+    "class": "kitty", "title": "~", "pid": 4242, "xwayland": False, "pinned": False,
+    "fullscreen": 0, "fullscreenClient": 0, "grouped": [], "tags": [],
+    "stableId": "18000002",
+}
+MONITORS_0571 = [
+    {"id": 0, "name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0,
+     "activeWorkspace": {"id": 1, "name": "1"}},
+    {"id": 1, "name": "DP-3", "x": 1920, "y": 0, "width": 2560, "height": 1440,
+     "scale": 1.25, "activeWorkspace": {"id": 2, "name": "2"}},
+]
+
+
+def _win(**changes):
+    client = {**CLIENT_0571, **changes}
+    return hyprctl.snapshot_from(MONITORS_0571, [], [client], None, None)["windows"][0]
+
+
+def test_an_ordinary_window_gains_only_its_monitor_and_stable_id():
+    assert _win() == {
+        "address": "0x55d0c2a1b2c0", "workspace": 2, "class": "kitty", "title": "~",
+        "at": [10, 45], "size": [940, 1025], "floating": False, "pid": 4242,
+        "monitor": "DP-3", "stable_id": "18000002",
+    }
+
+
+@pytest.mark.parametrize(
+    "mode,state",
+    [
+        (0, {}),
+        (1, {"maximized": True}),
+        (2, {"fullscreen": True}),
+        (False, {}),  # before Hyprland 0.42 the field was a bool
+        (True, {"fullscreen": True}),
+    ],
+)
+def test_maximized_is_reported_apart_from_fullscreen(mode, state):
+    win = _win(fullscreen=mode)
+    assert {k: win[k] for k in ("fullscreen", "maximized") if k in win} == state
+
+
+def test_group_tabs_pins_xwayland_tags_and_an_undrawn_window_are_reported():
+    tab = _win(grouped=["0x55d0c2a1b2c0", "0x55d0c2a1c000"], visible=False,
+               pinned=True, xwayland=True, tags=["work"])
+    assert tab["grouped"] == ["0x55d0c2a1b2c0", "0x55d0c2a1c000"]
+    assert tab["visible"] is False
+    assert tab["pinned"] is True and tab["xwayland"] is True
+    assert tab["tags"] == ["work"]
+
+
+def test_a_monitor_id_no_monitor_carries_is_left_out():
+    assert "monitor" not in _win(monitor=7)
+
+
+@pytest.mark.parametrize("arg", [
+    "100 200,address:0xabc",  # relative: hypruse sends only the exact form
+    "exact 1.5 2,address:0xabc",  # not integers
+    "exact 1 2 3,address:0xabc",
+    'exact 1 os.execute("id"),address:0xabc',
+])
+def test_window_pixel_arguments_reach_lua_only_as_exact_integers(arg):
+    # the numbers go into the Lua source unquoted, so anything that is not
+    # an integer is refused rather than spliced in
+    for name in ("movewindowpixel", "resizewindowpixel"):
+        with pytest.raises(hyprctl.HyprctlError, match=name) as caught:
+            hyprctl.lua_dispatch(name, (arg,))
+        assert "no Lua form" not in str(caught.value)
+
+
+def test_a_scratchpad_name_reaches_lua_as_a_literal():
+    assert hyprctl.lua_dispatch("togglespecialworkspace", ('a") os.exit("',)) == (
+        'hl.dsp.workspace.toggle_special("a\\034) os.exit(\\034")'
+    )
+    # no name is Hyprland's own unnamed scratchpad, special:special
+    assert hyprctl.lua_dispatch("togglespecialworkspace", ("",)) == (
+        'hl.dsp.workspace.toggle_special("special")'
+    )
+
+
+@pytest.mark.parametrize("key", ["5", "F5", "3270_Duplicate", "U20AC", "code:38", "a"])
+def test_the_shortcut_grammar_takes_key_names_a_digit_and_a_keycode_of_hypruses(key):
+    hyprctl._check_shortcut("", key, "0xabc")
+
+
+@pytest.mark.parametrize("key", ["38", "272", "00", "code:", "38:1"])
+def test_the_shortcut_grammar_refuses_a_bare_number_hyprland_reads_as_a_keycode(key):
+    # 272 and up is a mouse button to Hyprland's sendshortcut
+    with pytest.raises(hyprctl.RequestRefused, match="not a keysym name"):
+        hyprctl._check_shortcut("", key, "0xabc")
+
+
+def test_a_button_device_made_main_does_not_hide_the_second_layout(monkeypatch):
+    # destroying a virtual keyboard hands main to the last keyboard listed,
+    # a button device nobody switched, while the human types on layout 2
+    monkeypatch.setattr(hyprctl, "query", lambda what: {"keyboards": [
+        {"main": False, "layout": "es,us", "variant": "", "options": "",
+         "active_layout_index": 1},
+        {"main": True, "layout": "us", "variant": "", "options": "", "active_layout_index": 0}]})
+    assert hyprctl.layout_group() == (1, 2)
+    assert hyprctl.active_layout() == ("es", "", "")
+
+
+def test_with_every_keyboard_on_its_first_layout_main_is_read_as_before(monkeypatch):
+    monkeypatch.setattr(hyprctl, "query", lambda what: {"keyboards": [
+        {"main": False, "layout": "us", "active_layout_index": 0},
+        {"main": True, "layout": "fr", "variant": "", "options": "", "active_layout_index": 0}]})
+    assert hyprctl.layout_group() == (0, 1)
+    assert hyprctl.active_layout() == ("fr", "", "")
+
+
+def test_a_focus_that_did_not_land_sends_no_toggle(monkeypatch):
+    # Hyprland answers "ok" to a focuswindow a lock or a launcher kept from
+    # landing; the batch after it would toggle the window that kept it
+    sent = []
+    monkeypatch.setattr(hyprctl, "dispatch", lambda *a: sent.append(a))
+    monkeypatch.setattr(hyprctl, "_run", lambda *a: sent.append(a) or "ok\n\n\nok")
+
+    def landed():
+        raise RuntimeError("the focus did not move")
+
+    with pytest.raises(RuntimeError, match="did not move"):
+        hyprctl.focus_and_fullscreen("address:0xabc", "0", landed=landed)
+    assert sent == [("focuswindow", "address:0xabc")]

@@ -134,6 +134,11 @@ class FakeBus:
         if method == "GrabFocus":
             node["grabbed"] = True
             return [True]
+        if method == "SetTextContents":
+            if node.get("read_only"):  # GTK 4 answers false for a field it will not edit
+                return [False]
+            node["text"] = sig[1]  # sig = (signature, text)
+            return [True]
         if method == "InsertText":
             pos, text = int(sig[1]), sig[2]  # sig = (signature, position, text, length)
             n = int(sig[3])
@@ -171,6 +176,12 @@ class FakeBus:
         if name in ("CurrentValue", "MinimumValue", "MaximumValue"):
             return node[{"CurrentValue": "cur", "MinimumValue": "min", "MaximumValue": "max"}[name]]
         return node.get("name", "")
+
+    def set_prop(self, svc, path, iface, name, sig, value):  # Properties.Set, as Bus sends it
+        node = self.nodes[(svc, path)]
+        if node.get("read_only"):
+            raise a11y.CallRefused(f"setting {name} failed: PropertyReadOnly")
+        node[{"CurrentValue": "cur"}[name]] = value
 
     def conn_pid(self, svc):
         return self.pids.get(svc)
@@ -1673,3 +1684,95 @@ def test_the_sound_form_reads_whole():
     assert a11y.find_elements(bus, "app", "/root", name="Name row")[0][0]["action"] == "click"
     assert a11y.focused_text(bus, "app", "/root") == ("app", "/entry", 79)
     assert {"GetInterfaces", "GetText", "GetRelationSet", "GetAttributes", "GetName"} <= asked
+
+
+# --- setting a value or a field's text ------------------------------------------
+
+
+def _slider(**extra):
+    node = {"role": 51, "name": "Volume", "children": [], "cur": 20.0, "min": 0.0,
+            "max": 100.0, "ifaces": ["org.a11y.atspi.Value"], **extra}
+    return FakeBus({("app", "/s"): node}), ("app", "/s")
+
+
+def test_set_value_writes_current_value_and_the_reading_follows():
+    bus, s = _slider()
+    assert a11y.value_reading(bus, *s) == {"value": 20.0, "min": 0.0, "max": 100.0, "percent": 20}
+    assert a11y.set_value(bus, *s, 40) is True
+    assert a11y.value_reading(bus, *s) == {"value": 40.0, "min": 0.0, "max": 100.0, "percent": 40}
+
+
+def test_a_value_is_read_whatever_the_role():
+    # `ui` reads values only for sliders and spin buttons; a dial or a scroll
+    # bar carries one too, and a set must be able to read it back
+    bus, s = _slider(role=15)
+    assert a11y.value_reading(bus, *s)["value"] == 20.0
+
+
+def test_no_value_interface_reads_as_none_and_a_refused_write_as_false():
+    bus, s = _slider(ifaces=[])
+    assert a11y.value_reading(bus, *s) is None
+    bus, s = _slider(read_only=True)
+    assert a11y.set_value(bus, *s, 40) is False
+    assert a11y.value_reading(bus, *s)["value"] == 20.0
+
+
+def test_set_text_replaces_the_whole_contents():
+    e = ("app", "/e")
+    bus = FakeBus({e: {"role": 79, "name": "", "children": [], "text": "old", "caret": 1,
+                       "ifaces": ["org.a11y.atspi.EditableText", "org.a11y.atspi.Text"]}})
+    assert a11y.text_field_role(bus, *e) == 79
+    assert a11y.set_text(bus, *e, "new") is True
+    assert a11y.text_of(bus, *e) == "new"  # replaced, not inserted at the caret
+
+
+def test_text_field_role_needs_editable_text_and_names_a_password_field():
+    bus = FakeBus({("a", "/l"): {"role": 29, "name": "x", "children": [],
+                                 "ifaces": ["org.a11y.atspi.Text"]},
+                   ("a", "/p"): {"role": 40, "name": "", "children": [],
+                                 "ifaces": ["org.a11y.atspi.EditableText"]}})
+    assert a11y.text_field_role(bus, "a", "/l") is None
+    assert a11y.text_field_role(bus, "a", "/p") == a11y.PASSWORD_ROLE
+
+
+def test_a_field_that_refuses_the_text_is_false():
+    e = ("app", "/e")
+    bus = FakeBus({e: {"role": 79, "name": "", "children": [], "text": "old", "read_only": True,
+                       "ifaces": ["org.a11y.atspi.EditableText"]}})
+    assert a11y.set_text(bus, *e, "new") is False
+    assert a11y.text_of(bus, *e) == "old"
+
+
+def test_the_set_calls_refuse_in_a_dry_run(monkeypatch):
+    monkeypatch.setenv("HYPRUSE_DRYRUN", "1")
+    bus, s = _slider()
+    with pytest.raises(Exception, match="(?i)dry"):
+        a11y.set_value(bus, *s, 40)
+    with pytest.raises(Exception, match="(?i)dry"):
+        a11y.set_text(bus, *s, "x")
+    assert a11y.value_reading(bus, *s)["value"] == 20.0
+
+
+@pytest.mark.parametrize("reply", _ODD_REPLIES)
+def test_a_malformed_reply_to_the_set_calls_reads_as_not_there(reply):
+    # C14 for the readers behind click_ui value= and text=
+    bus = OddBus(reply)
+    reading = a11y.value_reading(bus, "s", "/p")
+    assert reading is None or isinstance(reading, dict)
+    assert a11y.set_text(bus, "s", "/p", "x") in (True, False)
+    role = a11y.text_field_role(bus, "s", "/p")
+    assert role is None or isinstance(role, int)
+
+
+def test_a_field_whose_role_cannot_be_read_is_not_offered_for_replacing():
+    # it may be a password field: unknown, so not a field set_text may fill
+    class NoRole(FakeBus):
+        def call(self, svc, path, iface, method, *sig):
+            if method == "GetRole":
+                raise a11y.CallRefused("GetRole")
+            return super().call(svc, path, iface, method, *sig)
+
+    e = ("app", "/e")
+    bus = NoRole({e: {"role": 40, "name": "", "children": [],
+                      "ifaces": ["org.a11y.atspi.EditableText"]}})
+    assert a11y.text_field_role(bus, *e) is None

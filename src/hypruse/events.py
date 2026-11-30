@@ -45,6 +45,17 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], int]] = {
     # word: monitor, window or region, and on Hyprland 0.57 also workspace
     # (anything else is passed through as it came)
     "screencast": (("state", "owner"), 1),
+    # a scratchpad shown (its name, then the monitor) or hidden (no name)
+    "activespecial": (("workspace", "monitor"), 1),
+    # 1 when a window went fullscreen or maximized, 0 when one left it; the
+    # event names no window
+    "fullscreen": (("state",), 0),
+    "monitoradded": (("name",), 0),
+    "monitorremoved": (("name",), 0),
+    # a keyboard's device name, then its layout's description, which can
+    # hold commas ("English (US, intl., with dead keys)")
+    "activelayout": (("keyboard", "layout"), 1),
+    "configreloaded": ((), 0),
 }
 
 _ADDRESS_FIELDS = {"address"}

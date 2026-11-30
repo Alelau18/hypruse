@@ -243,6 +243,22 @@ def test_modifiers_and_triple_clicks_are_unsupported(backend, fake):
     assert fake.calls() == []
 
 
+def test_unsupported_modifiers_and_triple_clicks_are_this_providers_gap(backend, fake):
+    # hypruse's pointer holds modifiers and triple clicks since 0.16.0
+    # (--mods, --triple); only this provider does not pass them on yet
+    backend.capture(app="yad")
+    fake.clear()
+    answers = [backend.click(element=1, modifiers=["shift"]),
+               backend.click(element=1, click_count=3),
+               backend.drag(from_xy=(1, 1), to_xy=(2, 2), modifiers=["ctrl"]),
+               backend.scroll(direction="down", modifiers=["ctrl"])]
+    for res in answers:
+        assert res.code == "unsupported_action"
+        assert "this provider" in res.message, res.message
+        assert "hypruse cannot" not in res.message and "hypruse clicks" not in res.message
+    assert fake.calls() == []
+
+
 # --- clicks by coordinate -------------------------------------------------------------
 
 
@@ -326,6 +342,21 @@ def test_drag_by_elements_in_the_foreground(backend, fake):
     fake.rule(["pointer"], result="drag ok; cursor now at (450, 320)")
     res = backend.drag(from_element=1, to_element=3, delivery_mode="foreground")
     assert res.ok and fake.argvs()[-1] == ["pointer", "drag", "150", "100", "450", "320"]
+
+
+def test_a_drag_reply_that_does_not_claim_the_drop_still_reads_as_the_pointer(backend, fake):
+    # hypruse's drag reply starts "drag sent, not verified:" because it cannot
+    # see a drop land; it is still a pointer action, and still unverifiable
+    desk = json.loads(json.dumps(fake.scenario["desktop"]))
+    desk["active_window"] = AGENT
+    fake.set(desktop=desk)
+    backend.capture(app="yad")
+    fake.rule(["pointer"], result=(
+        "drag sent, not verified: left pressed at (150, 100), moved to (450, 320) and released; "
+        "cursor now at (450, 320); hypruse cannot see whether the app took the drop, so check it "
+        "with then='screenshot' or 'ui'"))
+    res = backend.drag(from_element=1, to_element=3, delivery_mode="foreground")
+    assert (res.ok, res.path, res.effect, res.verified) == (True, "pointer", "unverifiable", None)
 
 
 def test_scroll_directions_and_default_point(backend, fake):
