@@ -793,6 +793,8 @@ def _render_items(tool: str, items: list[dict[str, Any]]) -> str:
                 parts.append(_q(b["description"]))
             if b.get("submap"):
                 parts.append(f"submap {_safe(b['submap'])}")
+            if b.get("release"):
+                parts.append("on release")
             lines.append("  ".join(parts))
         return "\n".join(lines)
     return "\n".join(json.dumps(x, separators=(",", ":")) for x in items)

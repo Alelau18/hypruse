@@ -39,6 +39,57 @@ def test_use_bind_empty_arg_dispatched_bare(fake_binds):
     assert fake_binds == [("togglefloating",)]
 
 
+HOLD = [
+    {"combo": "SUPER+ALT+D", "action": "exec", "arg": "dictate start", "description": "hold"},
+    {"combo": "SUPER+ALT+D", "action": "exec", "arg": "dictate stop", "release": True},
+    {"combo": "SUPER+R", "action": "exec", "arg": "on-release only", "release": True},
+    {"combo": "SUPER+M", "action": "exec", "arg": "press"},
+    {"combo": "SUPER+M", "action": "exec", "arg": "let go", "release": True, "submap": "resize"},
+]
+
+
+@pytest.fixture
+def hold_binds(monkeypatch):
+    monkeypatch.setattr(hyprctl, "binds", lambda: HOLD)
+    dispatched = []
+    monkeypatch.setattr(hyprctl, "dispatch", lambda *a: dispatched.append(a))
+    return dispatched
+
+
+@pytest.mark.parametrize("dry", [False, True], ids=["real", "dry-run"])
+def test_a_hold_bind_is_refused_and_neither_half_runs(hold_binds, monkeypatch, dry):
+    # a press bind and a release bind on one combo: running the press alone
+    # would start what only the release stops
+    if dry:
+        monkeypatch.setenv("HYPRUSE_DRYRUN", "1")
+    with pytest.raises(server.trust.TrustError, match="SUPER\\+ALT\\+D is a hold bind"):
+        server.use_bind("super+alt+d")
+    assert hold_binds == []
+
+
+def test_a_bind_that_only_runs_on_release_still_runs(hold_binds):
+    server.use_bind("SUPER+R")
+    assert hold_binds == [("exec", "on-release only")]
+
+
+def test_a_press_and_a_release_in_different_submaps_are_not_a_hold(hold_binds):
+    assert "hold" not in hyprctl.find_bind("SUPER+M")
+    assert hyprctl.find_bind("SUPER+ALT+D")["hold"] is True
+    server.use_bind("SUPER+M")
+    assert hold_binds == [("exec", "press")]
+
+
+def test_a_lua_hold_bind_is_refused_too(monkeypatch):
+    lua = [{"combo": "SUPER+ALT+D", "action": "lua", "dispatcher": "exec_cmd"},
+           {"combo": "SUPER+ALT+D", "action": "lua", "dispatcher": "exec_cmd", "release": True}]
+    monkeypatch.setattr(hyprctl, "binds", lambda: lua)
+    ran = []
+    monkeypatch.setattr(hyprctl, "run_lua_bind", lambda *a, **k: ran.append(a) or ("", ""))
+    with pytest.raises(server.trust.TrustError, match="hold bind"):
+        server.use_bind("SUPER+ALT+D")
+    assert ran == []
+
+
 def test_use_bind_unknown_raises(fake_binds):
     with pytest.raises(ValueError, match="no keybind"):
         server.use_bind("super+q")

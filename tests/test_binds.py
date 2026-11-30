@@ -73,6 +73,16 @@ def test_parse_binds_shapes():
     assert parsed[2]["submap"] == "resize"
 
 
+def test_parse_binds_keeps_the_release_flag_only_when_set():
+    raw = [
+        {"modmask": 72, "key": "D", "dispatcher": "exec", "arg": "start", "release": False},
+        {"modmask": 72, "key": "D", "dispatcher": "exec", "arg": "stop", "release": True},
+    ]
+    press, release = hyprctl.parse_binds(raw)
+    assert "release" not in press and release["release"] is True
+    assert press["combo"] == release["combo"] == "SUPER+ALT+D"
+
+
 def test_parse_binds_drops_mouse_binds():
     parsed = hyprctl.parse_binds(RAW)
     assert not any("mouse" in b["combo"] for b in parsed)

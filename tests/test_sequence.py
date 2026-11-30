@@ -704,8 +704,16 @@ def never_started(monkeypatch):
          "unknown event 'window_opened' for a wait_for step: window_open|window_close"),
         ({"op": "keyboard", "keys": "enter"}, "a keyboard step needs action: type|key"),
         ({"op": "wait_for", "match": "kitty"}, "a wait_for step needs event: window_open"),
+        ({"op": "keyboard", "action": "key", "keys": "ctrl+38"},
+         "the last part of the key combo is a number"),
+        ({"op": "keyboard", "action": "key", "keys": "hyper+x"}, "unknown modifier 'hyper'"),
+        ({"op": "keyboard", "action": "key", "keys": "Return, active"},
+         "the last part of the key combo is not a key name"),
+        ({"op": "keyboard", "action": "key"}, "key needs keys"),
+        ({"op": "keyboard", "action": "type"}, "type needs text"),
     ],
-    ids=["op", "pointer", "keyboard", "hypr", "wait_for", "no-action", "no-event"],
+    ids=["op", "pointer", "keyboard", "hypr", "wait_for", "no-action", "no-event",
+         "key-number", "key-modifier", "key-name", "no-keys", "no-text"],
 )
 def test_a_bad_later_step_is_refused_before_step_zero(wired, never_started, bad, reason):
     steps = [{"op": "pointer", "action": "click", "x": 1, "y": 2}, bad]
@@ -786,13 +794,16 @@ def test_a_config_reload_wait_without_a_match_still_passes_the_check():
                       {"op": "wait_for", "event": "config_reload", "match": ""}])
 
 
-# what each hypr action needs before it can pass at all (the check refuses it without)
+# what each keyboard and hypr action needs before it can pass at all (the
+# check refuses it without)
+_KEYBOARD_NEEDS = {"type": {"text": "hi"}, "key": {"keys": "ctrl+shift+t"}}
 _HYPR_NEEDS = {"workspace": {"workspace": "2"}, "move_window": {"workspace": "2"},
                "place_window": {"x": 1, "y": 2}, "resize_window": {"width": 3, "height": 4}}
 
 _ACCEPTED = (
     [{"op": "pointer", "action": a} for a in get_args(srv.PointerAction)]
-    + [{"op": "keyboard", "action": a} for a in get_args(srv.KeyboardAction)]
+    + [{"op": "keyboard", "action": a, **_KEYBOARD_NEEDS[a]}
+       for a in get_args(srv.KeyboardAction)]
     + [{"op": "hypr", "action": a, **_HYPR_NEEDS.get(a, {})} for a in get_args(srv.HyprAction)]
     + [{"op": "wait_for", "event": e} for e in get_args(srv.WaitEvent)]
     + [{"op": "click_ui", "name": "Save"}]

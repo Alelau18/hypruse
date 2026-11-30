@@ -89,6 +89,19 @@ All notable changes to this project are documented here. The format follows
   server has. The CLI state no longer carries a held button.
 
 ### Fixed
+- **`use_bind` refuses a hold bind instead of running half of it.** A combo
+  with one bind for its keys going down and another for their coming up
+  (push-to-talk, a dictation key) was read as two binds on the same combo
+  with nothing to tell them apart, and `use_bind` ran the first: the press,
+  with nothing to run the release that stops it. `binds` now marks a bind
+  that runs on release (`release: true`, `on release` in the shell), and
+  `use_bind` refuses a combo that has both halves in one submap, in a dry
+  run too (exit 3). A bind that only runs on release still runs.
+- **A key combo that cannot be read stops a `sequence` before its first
+  step.** A keyboard step's unknown modifier, a key that is not a key name,
+  or missing `keys` or `text`, was found only when the step's turn came,
+  after the steps before it had clicked or typed. It is now refused with
+  the other step checks, naming the step.
 - **The server instructions fit in what a client passes on.** Claude Code
   gives a model the first 4096 characters of a server's instructions and
   drops the rest. At 4871 the default text lost the second half of its

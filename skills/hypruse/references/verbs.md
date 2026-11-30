@@ -282,6 +282,7 @@ the config has one:
 SUPER+Q  exec kitty  "terminal"
 SUPER+SPACE  exec wofi --show drun  "launcher"
 SUPER+F  lua  "scratchpad"
+SUPER+ALT+D  exec dictate stop  on release
 ```
 
 Exit codes: 0, 1.
@@ -289,7 +290,10 @@ Exit codes: 0, 1.
 Notes: this is how the owner drives the desktop; run one with `use_bind`.
 An action of `lua` is a bind in a Lua Hyprland config: it names the
 `hl.dsp` dispatcher when it is one, and a bare `lua` runs a Lua function,
-which only its description explains. `use_bind` runs both.
+which only its description explains. `use_bind` runs both. `on release`
+(`"release": true` in the JSON) marks a bind that runs when its keys are let
+go; a combo with a press bind and a release bind is a hold, which
+`use_bind` refuses.
 `keyboard key super+...` never triggers these binds: its keys go past
 Hyprland's bind matcher, or are refused when they would reach a bind.
 
@@ -814,7 +818,8 @@ Exit codes: 0; 1 (no such bind, a `lua` bind whose function failed, or one
 the config reload moved between reading it and running it: run it again); 3
 (refused outright while HYPRUSE_CONFINE or HYPRUSE_BACKGROUND=1 is set,
 because a bind runs an arbitrary compositor action that cannot be scoped to
-a window).
+a window; and a hold bind, which has one action for its keys going down and
+another for their coming up: running one would leave the other undone).
 
 Notes: the only reliable way to run the owner's launchers, scratchpads and
 layout shortcuts, because synthetic keypresses never reach Hyprland's bind

@@ -434,9 +434,10 @@ def test_a_selector_in_the_keys_never_reaches_hyprland_from_a_sequence(wired_bg,
     monkeypatch.setattr(srv.hyprctl, "dispatch", REAL_DISPATCH)
     monkeypatch.setattr(srv.hyprctl, "_provider", srv.hyprctl.LUA)
     monkeypatch.setattr(srv.hyprctl, "_run", lambda *a: sent.append(a) or "ok")
-    out = str(srv.sequence([{"op": "keyboard", "action": "key", "keys": "x, active",
-                             "window": "0xa"}]))
-    assert "not a key name" in out
+    # refused with the other step checks, before the run starts
+    with pytest.raises(ValueError, match="step 0: .*not a key name.*nothing was done"):
+        srv.sequence([{"op": "keyboard", "action": "key", "keys": "x, active",
+                       "window": "0xa"}])
     assert sent == []
 
 

@@ -3768,7 +3768,8 @@ def binds() -> list[dict[str, Any]]:
     with the combo (it runs the bound action). An action of `lua` is a bind
     in a Lua Hyprland config: `dispatcher` names the hl.dsp dispatcher it
     runs, and a bind without one runs a Lua function, which only its
-    description explains; `use_bind` runs both. NOTE: the `keyboard` tool
+    description explains; `use_bind` runs both. `release: true` marks a
+    bind that runs when its keys are let go. NOTE: the `keyboard` tool
     canNOT trigger these compositor binds (synthetic keys reach apps, not
     Hyprland's bind matcher), so do not try to press them."""
     return hyprctl.binds()
@@ -3810,7 +3811,8 @@ def use_bind(combo: str, then: Then = "none") -> list[Any] | str:
     (the only reliable way: synthetic keypresses do not trigger compositor
     binds). Use it to drive the owner's configured workflows: launchers,
     layout shortcuts, scratchpads. A `lua` bind (a Lua Hyprland config)
-    runs too, the way pressing it would. `then`
+    runs too, the way pressing it would. A hold bind (one bind on the
+    press, another with `release` on the same combo) is refused. `then`
     ('desktop'|'screenshot'|'ui'|'none') appends the result to this call
     (handy after a launcher bind). Refused
     while HYPRUSE_CONFINE is set or the background guarantee is on
@@ -3824,6 +3826,15 @@ def use_bind(combo: str, then: Then = "none") -> list[Any] | str:
     bind = hyprctl.find_bind(combo)
     if bind is None:
         raise ValueError(f"no keybind {combo!r}; call binds() for the exact combos")
+    if bind.get("hold"):
+        # running the press alone would leave what it started (a recording,
+        # a push-to-talk) with nothing to stop it
+        raise trust.TrustError(
+            f"{bind['combo']} is a hold bind: one action runs when its keys go down and "
+            "another when they come up, and use_bind runs a single action, so what the "
+            "press starts would never be stopped. Nothing was run; ask the human to "
+            "press it."
+        )
     _refuse_while_held("a keybind runs a compositor action, which can move the focus or "
                        "switch the workspace")
     if bind["action"] == hyprctl.LUA_BIND:
@@ -4411,6 +4422,18 @@ def _step_problem(step: dict[str, Any]) -> str | None:
             _wait_names(step["event"], str(step.get("match", "")))
         except ValueError as exc:
             return str(exc)
+    if op == "keyboard":
+        # the keyboard tool's own argument errors, which it raises before
+        # it focuses anything: a combo that cannot be read is known now
+        if step["action"] == "type" and not step.get("text"):
+            return "type needs text"
+        if step["action"] == "key":
+            if not step.get("keys"):
+                return "key needs keys"
+            try:
+                hinput.parse_combo(str(step["keys"]))
+            except hinput.InputError as exc:
+                return str(exc)
     if op == "hypr":
         # hypr's refusal of a target on an action that acts on no window,
         # then its other argument errors, as the tool checks them

@@ -1365,7 +1365,8 @@ def parse_binds(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     Pointer-button and lid/switch binds are dropped (nothing here can
     reproduce them); keycode-only binds keep a code: marker so they are at
     least visible; a Lua bind's action reads `lua`, with the hl.dsp
-    dispatcher's name when it is one, and no arg.
+    dispatcher's name when it is one, and no arg; a bind that runs when its
+    keys are let go carries `release`.
     """
     out: list[dict[str, Any]] = []
     for b in raw:
@@ -1386,6 +1387,8 @@ def parse_binds(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
             entry["description"] = b["description"]
         if b.get("submap"):
             entry["submap"] = b["submap"]
+        if b.get("release"):
+            entry["release"] = True
         out.append(entry)
     return out
 
@@ -1525,8 +1528,17 @@ def _norm_combo(combo: str) -> str:
 
 
 def find_bind(combo: str) -> dict[str, Any] | None:
+    """The first bind on `combo`, with `hold` set when the combo is a hold:
+    one bind for its keys going down and another, in the same submap, for
+    their coming up. The two actions belong together (start and stop), and
+    nothing here can run one and later the other as a held key does."""
     target = _norm_combo(combo)
-    for b in binds():
-        if _norm_combo(b["combo"]) == target:
-            return b
-    return None
+    on = [b for b in binds() if _norm_combo(b["combo"]) == target]
+    if not on:
+        return None
+    halves: dict[str, set[bool]] = {}
+    for b in on:
+        halves.setdefault(b.get("submap", ""), set()).add(bool(b.get("release")))
+    if any(len(h) == 2 for h in halves.values()):
+        return {**on[0], "hold": True}
+    return on[0]
