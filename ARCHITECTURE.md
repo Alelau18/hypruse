@@ -400,15 +400,31 @@ and reading the tree again does not change that. Probe L1 (Hyprland
   frames at `misc:render_unfocused_fps`; the property alone waits for the
   next title or class change. `background.enrolled` reads the process's
   own set and the tag (or calm's `hypruse-agent` tag), so a CLI verb does
-  not set it again. It does nothing in read-only mode, in a dry run or
-  outside `HYPRUSE_CONFINE`, and its own failure never fails the call. An
-  acting call passes `acting=True` and enrolls whatever hidden window it
-  works on; a read enrolls only the agent's own (`_agents_own`: a window
-  `launch` recorded, or one on an agent workspace), so reading a window the
-  human parked on a workspace of theirs sets nothing on it.
+  not set it again. It enrolls nothing in read-only mode, does nothing at
+  all in a dry run or outside `HYPRUSE_CONFINE`, and its own failure never
+  fails the call. Only the agent's own windows are enrolled (`_agents_own`:
+  a window `launch` recorded, or one on an agent workspace), by a read or
+  an action.
+- Any other hidden window, one the human parked on a workspace of theirs,
+  one Hyprland would not enroll, and every hidden window in read-only
+  mode, gets captures instead (`_give_frames`): `screenshot.wake` once
+  before a read (none when the window had one within the pump's period,
+  so `click_ui`'s lookup adds none), and after an action (`acting=True`) a
+  pump, `_pump`: one daemon thread per window that captures `_PUMP_HZ` (4)
+  times a second until `_PUMP_S` (5 s) after the end of the last action on
+  it (`_acted` keeps a running pump going), and ends early after
+  two captures in a row that could not be made (the window closed, a
+  monitor shows it, it was enrolled, the session is locked). Each capture
+  is one frame for the app; nothing is set on the window. `_ui_wait`
+  captures such a window before each of its reads, so a wait is its pump.
+  Measurements behind the numbers: 0 of 6 late-arriving pages fresh with
+  no frames, 6 of 6 within 0.2 s at 2 Hz or more, about 25 ms a capture.
 - There is no off: in 0.57.2 the timer forgets a window only when it is
   destroyed, and `render_unfocused 0` plus untagging left it getting
-  frames. That is why only windows the agent works on are enrolled, and why
+  frames. (Read in 0.57.1's `Renderer.cpp` and seen live: the timer's
+  list is pruned only when a listed window is destroyed, and the prune then
+  drops every window whose property is off. hypruse does not use that.)
+  That is why only the agent's own windows are enrolled, and why
   `focus_on_activate` and `CALM_TAG` stay untouched (doctor's `calmed()`
   keeps its meaning).
 - `a11y.find_elements` reports `placeholder` (`a11y._placeholder`: a
@@ -424,10 +440,11 @@ and reading the tree again does not change that. Probe L1 (Hyprland
   starts `_wake_on_title` on a daemon thread: it waits on the kept event
   feed, from the action's mark, for a `windowtitlev2` naming the window
   (at most 6 s), then wakes it once. Only the MCP server keeps a feed, so
-  a CLI verb has the placeholder check alone.
+  a CLI verb has the capture before its read and the placeholder check.
 
-`wait_for(event="ui")` (`_ui_wait`) builds on this. It enrolls the window
-as a read does (the agent's own only), then, off the tool lock, reads it every 0.25 s with `find_elements(name=,
+`wait_for(event="ui")` (`_ui_wait`) builds on this. It gives the window
+frames as a read does (the agent's own enrolled, another captured before
+each read), then, off the tool lock, reads it every 0.25 s with `find_elements(name=,
 actionable=False, page_only=<browser>)`, keeping what `ui` would list
 (inside the window). The page-only read matters: a browser's tab takes the
 page's title at the commit, before the page is in the tree. A placeholder

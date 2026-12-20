@@ -1039,6 +1039,17 @@ def _recalled_control(client: dict[str, Any], name: str, index: int) -> dict[str
 _ENROLL_SETTLE = 0.1  # after enrolling: one frame at render_unfocused_fps 15 comes within it
 _WAKE_SETTLE = 0.1  # after a wake capture, for the app to draw before the tree is read
 _WAKE_TITLE_S = 6.0  # how long the fallback waits for a title after a background action
+# The pump: captures of a hidden window that is not enrolled, after an action
+# on it. Measured on Hyprland 0.57.1 with Chromium 150 (2026-12): content that
+# arrived after the page's first draw never reached the tree with no frames
+# (0 of 6), and was there within 0.2 s at 2 captures a second or more; a
+# capture of a 1885x2120 window took about 25 ms.
+_PUMP_HZ = 4.0
+_PUMP_S = 5.0  # how long after the last action on the window
+_PUMP_MISSES = 2  # captures in a row that could not be made (closed, shown, locked) end it
+_pumps: dict[str, list[float]] = {}  # address -> [when its pump ends, misses in a row]
+_captured: dict[str, float] = {}  # address -> when hypruse last captured it for a frame
+_pumps_lock = threading.Lock()  # guards both
 
 
 def _agents_own(client: dict[str, Any]) -> bool:
@@ -1054,24 +1065,126 @@ def _agents_own(client: dict[str, Any]) -> bool:
 
 def _freshen(client: dict[str, Any], acting: bool = False) -> None:
     """Before hypruse acts on or reads a window: when no monitor shows its
-    workspace, enroll it once for frames (background.enroll), so its tree
-    and its pixels keep up while it stays hidden. Enrollment cannot be
-    undone (Hyprland keeps sending the window frames until it closes, at
-    misc:render_unfocused_fps), so it is for windows the agent works on:
-    any window it acts on (`acting`), and on a read only the agent's own
-    (_agents_own). A read of another hidden window, one the human parked
-    on a workspace of theirs, sets nothing: a page missing from its tree is
-    still fetched by one capture (_wake_hidden). Not in read-only mode or a
-    dry run, where hypruse changes nothing; not for a window outside
-    HYPRUSE_CONFINE; never a reason for the call to fail."""
+    workspace, give it frames, so its tree and its pixels keep up while it
+    stays hidden. A window of the agent's own (_agents_own) is enrolled once
+    (background.enroll). Enrollment cannot be undone (Hyprland keeps sending
+    the window frames until it closes, at misc:render_unfocused_fps), so it
+    is never set on another window, one the human parked on a workspace of
+    theirs: that one gets captures instead (_give_frames), one before a read
+    and a few a second for a while after an action (`acting`), and nothing
+    is left on it. So does a window Hyprland would not enroll, and any
+    hidden window in read-only mode, where hypruse sets nothing. Nothing in
+    a dry run; not for a window outside HYPRUSE_CONFINE; never a reason for
+    the call to fail."""
     addr = client.get("address")
-    if (not addr or READONLY or journal.dry_run() or bg.enrolled(client)
-            or bg.unenrollable(addr) or not (acting or _agents_own(client))):
+    if not addr or journal.dry_run() or bg.enrolled(client):
         return
     with contextlib.suppress(Exception):
         trust.guard_client(client)
-        if shot.unshown(client, hyprctl.query("monitors")) and bg.enroll(addr):
+        if not shot.unshown(client, hyprctl.query("monitors")):
+            return
+        if (not READONLY and not bg.unenrollable(addr) and _agents_own(client)
+                and bg.enroll(addr)):
             time.sleep(_ENROLL_SETTLE)  # its first frame, before the read or the action
+            return
+        _give_frames(client, acting)
+
+
+def _give_frames(client: dict[str, Any], acting: bool) -> None:
+    """Frames for a hidden window that is not enrolled, by capturing it
+    (screenshot.wake: the window's own surface, thrown away; each capture
+    is one frame for the app). One capture now, before the read or the
+    action, so that what is read is what the app holds now: an app that
+    gets no frames keeps what arrived after its last draw out of its tree.
+    After an action the pump goes on (_pump), since what the action started
+    (a page loading in steps, a list filling in) needs frames to get
+    through. No capture when the window had one within the pump's period:
+    click_ui comes here twice (as an action, then for its lookup), and a
+    sequence's steps on a pumped window are not slowed by one each."""
+    addr = client["address"]
+    with _pumps_lock:
+        recent = time.monotonic() - _captured.get(addr, -1e9) < 1.0 / _PUMP_HZ
+        pumping = addr in _pumps
+    made = False
+    if not recent:
+        made = _capture(client)
+        if made:
+            time.sleep(_WAKE_SETTLE)
+    if acting and (made or recent or pumping):
+        _pump(addr)
+
+
+def _capture(client: dict[str, Any]) -> bool:
+    """One capture of a hidden window (a frame for it), and when: False when
+    it could not be made."""
+    if not shot.wake(client):
+        return False
+    with _pumps_lock:
+        _captured[client["address"]] = time.monotonic()
+    return True
+
+
+def _pump(address: str, start: bool = True) -> None:
+    """Capture this hidden window _PUMP_HZ times a second until _PUMP_S after
+    the last call of this for it, on one daemon thread per window. With
+    `start` False only a pump that runs is kept going (the end of an
+    action, _acted: its time counts from there, not from before a slow
+    one). In a CLI verb the process ends first, and the pump with it: the
+    next verb's read captures before it reads."""
+    with _pumps_lock:
+        state = _pumps.get(address)
+        if state is not None:
+            state[0], state[1] = time.monotonic() + _PUMP_S, 0
+            return
+        if not start:
+            return
+        _pumps[address] = [time.monotonic() + _PUMP_S, 0]
+
+    def run() -> None:
+        while True:
+            time.sleep(1.0 / _PUMP_HZ)
+            if not _pump_tick(address):
+                return
+
+    try:
+        _spawn(run)
+    except Exception:
+        with _pumps_lock:  # no thread: no pump, or every later action would only "keep it going"
+            _pumps.pop(address, None)
+        raise
+
+
+def _pump_tick(address: str) -> bool:
+    """One capture of a pumped window; False when its pump is over: its time
+    is up, or _PUMP_MISSES captures in a row could not be made (the window
+    closed, a monitor shows it now, it was enrolled meanwhile, the session
+    is locked)."""
+    with _pumps_lock:
+        state = _pumps.get(address)
+        if state is None or time.monotonic() >= state[0]:
+            _pumps.pop(address, None)
+            return False
+    made = False
+    with contextlib.suppress(Exception):
+        client = _client_by_address(address)
+        made = bool(client is not None and _starved(client) and _capture(client))
+    with _pumps_lock:
+        state = _pumps.get(address)
+        if state is None:
+            return False
+        state[1] = 0 if made else state[1] + 1
+        if state[1] >= _PUMP_MISSES:
+            del _pumps[address]
+            return False
+    return True
+
+
+def _starved(client: dict[str, Any]) -> bool:
+    """Whether the window gets no frames by itself: no monitor shows its
+    workspace and it is not enrolled. False when that cannot be told."""
+    with contextlib.suppress(Exception):
+        return not bg.enrolled(client) and shot.unshown(client, hyprctl.query("monitors"))
+    return False
 
 
 def _wake_hidden(client: dict[str, Any]) -> bool:
@@ -1160,7 +1273,7 @@ def _ui_read(
     `offset` counts elements in walk order, before the window-rect filter
     below, so the pages of one tree neither overlap nor skip."""
     client = _resolve_window(window)
-    _freshen(client)  # a read: click_ui enrolled its window before its lookup
+    _freshen(client)  # a read (click_ui gave its window frames, as an action, before its lookup)
     cls = client.get("class", "the window")
     try:
         got = _tree_frame(client)
@@ -1538,6 +1651,8 @@ def _acted(msg: str, then: str, window: str = "", fallback: bool = True) -> list
     msg += _take_unseen()
     if window and not fallback and bg.unenrollable(window) and not journal.dry_run():
         _wake_on_title(window)
+    if window and not fallback:
+        _pump(window, start=False)  # a pump that runs: its time counts from the action's end
     if then == "none":
         return msg
     head = _text(msg)
@@ -5491,15 +5606,21 @@ def _ui_wait(
 ) -> list[Any] | dict[str, Any] | str:
     """wait_for(event='ui'): read the window's tree every _UI_WAIT_STEP
     until a control named like `match` is there (or with `gone`, is not),
-    off the tool lock like the other waits. A hidden window of the agent's
-    own is enrolled for frames first (_freshen, as a read: another window is
-    left alone); when a read still finds the page missing from
-    the tree, one capture wakes it (_wake_hidden), once per wait. A walk
-    that stopped early, or a page not yet in the tree, never counts as
-    gone."""
+    off the tool lock like the other waits. A hidden window is given frames
+    first (_freshen, as a read: the agent's own is enrolled, another is
+    captured once), and one that is not enrolled is captured again before
+    each further read, so the wait is its pump for as long as it lasts.
+    When a read still finds the page missing from the tree, one capture
+    wakes it (_wake_hidden), once per wait. A walk that stopped early, or a
+    page not yet in the tree, never counts as gone."""
     client = _resolve_window(window)
     addr, cls = client["address"], client.get("class", "the window")
     _freshen(client)
+    feeds = False  # whether this wait may capture the window: as _freshen decides it
+    with contextlib.suppress(Exception):
+        if not journal.dry_run():
+            trust.guard_client(client)
+            feeds = True
     deadline = time.monotonic() + timeout_s
     first, woke = True, False
     report: dict[str, Any] = {}
@@ -5535,6 +5656,9 @@ def _ui_wait(
             left = deadline - time.monotonic()
             if left <= 0:
                 break
+            if feeds and _starved(now):
+                with contextlib.suppress(Exception):
+                    _capture(now)  # a frame, for the next read to find what came since
             time.sleep(min(_UI_WAIT_STEP, left))
     after = f"{timeout_s:.0f}s"
     missing = report.get("placeholder")
@@ -6711,7 +6835,7 @@ def build_app() -> Any:
     the local desktop; the one thing they set is render_unfocused, with the
     hypruse-fresh tag, on a hidden window of the agent's own that they
     read, so that it keeps drawing: _freshen, never in read-only mode and
-    never on another window); acting tools are annotated
+    never on another window, which is captured instead); acting tools are annotated
     destructive, since a click or a keypress can do anything the user
     could.
 

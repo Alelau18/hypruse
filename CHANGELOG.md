@@ -543,9 +543,25 @@ All notable changes to this project are documented here. The format follows
   a window `screenshot`, `wait_for(event="ui")`), and Hyprland then sends
   it frames until it closes, at `misc:render_unfocused_fps`. Now a read
   does that only for a window of an app the agent opened or one on an
-  agent workspace. Acting on a window (`click_ui`, `keyboard(window=)`, a
-  background scroll) enrolls it as before. A page missing from the tree of
-  a hidden window that was not enrolled is still fetched by one capture.
+  agent workspace. (The next entry takes the same step for actions, and
+  says what another hidden window gets instead.)
+- **A hidden window of yours is never left drawing, and is read fresh.**
+  Acting on a hidden window (`click_ui`, `keyboard(window=)`, a background
+  scroll) turned `render_unfocused` on for it until it closed, also when
+  the window was yours; measured here, an animated page then drew at 60
+  frames a second while hidden (about a tenth of a core more), and turning
+  the property off did not stop it. And a read of a hidden window that was
+  not enrolled could be stale: with no frames, Chromium keeps what arrives
+  after a page's first draw out of its tree (0 of 6 such pages were fresh,
+  and the one capture hypruse makes for an empty stand-in page does not
+  fire for a half-loaded one). Now only the agent's own windows are
+  enrolled. Any other hidden window is captured instead (its own surface,
+  thrown away; each capture is one frame for the app): once before every
+  read, before each read of a `wait_for(event="ui")`, and 4 times a second
+  for 5 s after an action on it. With captures at 2 a second or more the
+  late content was in the tree within 0.2 s in every case; a capture of a
+  1885x2120 window takes about 25 ms. A hidden window in read-only mode,
+  and one Hyprland would not enroll, are captured the same way.
 - **The file chooser rule is on for 2 s, not 15, when the portal is up.**
   hypruse counted the portal as cold until it had seen a chooser itself,
   so every new server started with Hyprland's 15 s window. It now reads

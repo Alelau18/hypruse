@@ -34,6 +34,7 @@ from hypruse import screenshot as shot
 REAL_GRIM = shot._grim
 REAL_NOTIFY = hyprctl.notify
 REAL_FRESHEN = server._freshen
+REAL_STARVED = server._starved
 REAL_EVENT_SOCKET = events._socket_path
 
 # A bare `python -m pytest` can import an installed hypruse (a distro
@@ -345,16 +346,28 @@ def no_fresh_enrolling(request, monkeypatch):
     """
     monkeypatch.setattr(bg, "_enrolled", set())
     monkeypatch.setattr(bg, "_unenrollable", set())
+    monkeypatch.setattr(server, "_pumps", {})
+    monkeypatch.setattr(server, "_captured", {})
     if request.node.get_closest_marker("e2e") or request.node.get_closest_marker("background"):
         return
     monkeypatch.setattr(server, "_freshen", lambda client, **_: None)
+    # nor captured for a frame while a ui wait reads it
+    monkeypatch.setattr(server, "_starved", lambda client: False)
 
 
 @pytest.fixture
 def real_freshen(monkeypatch):
-    """The real server._freshen, with no settle after an enrollment."""
+    """The real server._freshen, with no settle after an enrollment or a
+    capture, and no thread: the captures it makes (the window's address) and
+    the pumps it starts (their loop, not run) are what it gives back."""
+    seen = {"captures": [], "pumps": []}
     monkeypatch.setattr(server, "_freshen", REAL_FRESHEN)
+    monkeypatch.setattr(server, "_starved", REAL_STARVED)
     monkeypatch.setattr(server, "_ENROLL_SETTLE", 0)
+    monkeypatch.setattr(server, "_WAKE_SETTLE", 0)
+    monkeypatch.setattr(shot, "wake", lambda c: seen["captures"].append(c["address"]) or True)
+    monkeypatch.setattr(server, "_spawn", seen["pumps"].append)
+    return seen
 
 
 @pytest.fixture(autouse=True)

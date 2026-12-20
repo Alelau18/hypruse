@@ -96,13 +96,13 @@ def zoom_region(x: float, y: float, size: str = "", window: str = "") -> tuple[i
     return clamp_box(x, y, w, h, (bx, by, bw, bh))
 
 
-def _grim(args: list[str]) -> bytes:
+def _grim(args: list[str], timeout: float = 10) -> bytes:
     if shutil.which("grim") is None:
         raise ScreenshotError("grim not found, install grim for screenshots")
     try:
-        proc = subprocess.run(["grim", *args, "-"], capture_output=True, timeout=10)
+        proc = subprocess.run(["grim", *args, "-"], capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise ScreenshotError("grim timed out after 10s") from exc
+        raise ScreenshotError(f"grim timed out after {timeout:g}s") from exc
     if proc.returncode != 0 or not proc.stdout:
         raise ScreenshotError(f"grim failed: {proc.stderr.decode(errors='replace').strip()}")
     return proc.stdout
@@ -317,6 +317,9 @@ def unshown(c: dict[str, Any], monitors: list[dict[str, Any]]) -> bool:
     return ref not in hyprctl.visible_workspaces(monitors)
 
 
+WAKE_TIMEOUT = 2.0  # seconds a throwaway capture may take
+
+
 def wake(c: dict[str, Any]) -> bool:
     """One capture of the window's own surface (grim -T), thrown away. A
     hidden window that gets no frames is drawn for it and gets a frame
@@ -328,7 +331,9 @@ def wake(c: dict[str, Any]) -> bool:
     if not toplevel or trust.session_locked():
         return False
     try:
-        _grim(["-t", "jpeg", "-T", str(toplevel)])
+        # (its own short limit: it runs before every read of a hidden window
+        # that is not enrolled, and a capture takes some 25 ms)
+        _grim(["-t", "jpeg", "-T", str(toplevel)], timeout=WAKE_TIMEOUT)
     except ScreenshotError:
         return False
     return True
