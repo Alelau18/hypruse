@@ -1445,7 +1445,7 @@ def _count(reply: Any) -> int:
     """A count property's reply (NActions, ChildCount), -1 when unreadable."""
     try:
         return -1 if isinstance(reply, CallRefused) else int(reply[0])
-    except (IndexError, ValueError, TypeError):
+    except _BAD_REPLY:  # an infinite count raises OverflowError
         return -1
 
 
@@ -1773,14 +1773,17 @@ def showing_fields(
 
 
 @_tolerant(str)
-def parent_name(bus: Bus, svc: str, path: str) -> str:
+def parent_name(bus: Bus, svc: str, path: str, owner: Owner | None = None) -> str:
     """The accessible name of the element's parent, "" when unreadable. GTK
     3's file chooser puts its location field in a box named "Location
-    Layer", which tells it from the search field."""
+    Layer", which tells it from the search field. The parent is a reference
+    the app chose: one `owner` does not own is not asked."""
     try:
         ref = bus.prop(svc, path, _ACCESSIBLE, "Parent")
         psvc, ppath = ref
     except (CallRefused, ValueError, TypeError):
+        return ""
+    if not _owner(bus, svc, owner).owns(str(psvc)):
         return ""
     return _name(bus, str(psvc), str(ppath))
 
@@ -1790,7 +1793,7 @@ _APPLICATION_ROLE = 75  # AtspiRole APPLICATION: an app's root
 
 
 @_tolerant(bool)
-def is_file_chooser(bus: Bus, svc: str, path: str) -> bool:
+def is_file_chooser(bus: Bus, svc: str, path: str, owner: Owner | None = None) -> bool:
     """Whether this window is a GTK file chooser dialog: its location field
     completes a path inline as it is typed, so keys sent one at a time
     garble the path. window_frame_for hands an app's only window over as
@@ -1798,7 +1801,8 @@ def is_file_chooser(bus: Bus, svc: str, path: str) -> bool:
     process, so for a root the role is read from its one frame."""
     role = _role_num(bus, svc, path)
     if role == _APPLICATION_ROLE:
-        frames = _children(bus, svc, path)
+        # the root's children are references the app chose: only owned ones
+        frames = _owner(bus, svc, owner).keep(_children(bus, svc, path))
         return len(frames) == 1 and _role_num(bus, *frames[0]) == FILE_CHOOSER_ROLE
     return role == FILE_CHOOSER_ROLE
 
@@ -1809,11 +1813,14 @@ COMBO_BOX_ROLE, TOGGLE_ROLE, SCROLL_BAR_ROLE = 11, 62, 48
 _STATE_VERTICAL = 29
 
 
-def parent_role(bus: Bus, svc: str, path: str) -> int:
-    """The AtspiRole number of the element's parent, -1 when unreadable."""
+def parent_role(bus: Bus, svc: str, path: str, owner: Owner | None = None) -> int:
+    """The AtspiRole number of the element's parent, -1 when unreadable or
+    when the parent is an object `owner` does not own (never asked)."""
     try:
         psvc, ppath = bus.prop(svc, path, _ACCESSIBLE, "Parent")
     except (CallRefused, ValueError, TypeError):
+        return -1
+    if not _owner(bus, svc, owner).owns(str(psvc)):
         return -1
     return _role_num(bus, str(psvc), str(ppath))
 

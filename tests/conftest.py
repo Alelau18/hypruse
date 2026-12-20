@@ -214,6 +214,7 @@ def no_known_clients_refresh(monkeypatch):
     # and the input layer's briefly cached monitor layout starts empty
     monkeypatch.setattr(server.hinput, "_layout", None)
     monkeypatch.setattr(server, "_known_clients", None)
+    monkeypatch.setattr(server, "_told", {})  # windows a test told the agent about
 
 
 @pytest.fixture(autouse=True)

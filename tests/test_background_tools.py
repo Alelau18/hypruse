@@ -126,10 +126,11 @@ def wired_bg(monkeypatch):
 
     monkeypatch.setattr(srv.a11y, "showing_fields", showing_fields)
     s["chooser"] = False
-    monkeypatch.setattr(srv.a11y, "is_file_chooser", lambda bus, svc, path: s["chooser"])
+    monkeypatch.setattr(srv.a11y, "is_file_chooser",
+                        lambda bus, svc, path, owner=None: s["chooser"])
     s["layers"] = {}  # field path -> the name of the box it sits in
     monkeypatch.setattr(srv.a11y, "parent_name",
-                        lambda bus, svc, path: s["layers"].get(path, ""))
+                        lambda bus, svc, path, owner=None: s["layers"].get(path, ""))
     texts = {"field": ""}
 
     def insert(bus, svc, path, text):
@@ -2676,6 +2677,14 @@ def test_typed_text_with_a_newline_arms_a_scope(scoped, wired_bg):
     assert [kind for kind, _ in scoped["order"]][:2] == ["arm", "keys"]
 
 
+def test_typed_text_with_only_spaces_arms_nothing(scoped, wired_bg):
+    # a space in a sentence is a character: arming for it would send a
+    # chooser the human opens meanwhile to the agent's workspace
+    wired_bg["fields"] = []  # no accessibility field: the text goes as keys
+    srv.keyboard("type", text="a b c", window="0xa")
+    assert [kind for kind, _ in scoped["order"]] == ["keys"]
+
+
 def test_keys_to_a_window_on_a_workspace_a_rule_cannot_name_arm_nothing(scoped, monkeypatch):
     monkeypatch.setattr(srv, "_resolve_window", lambda w="": dict(
         CLIENT, workspace={"id": -99, "name": "special:my vault"}))
@@ -2772,7 +2781,8 @@ def gtk4(wired_bg, monkeypatch):
     monkeypatch.setattr(srv, "_ui_read", ui_read)
     monkeypatch.setattr(srv.a11y, "element_now", element_now)
     monkeypatch.setattr(srv.a11y, "has_action", lambda bus, svc, path: g["has_action"])
-    monkeypatch.setattr(srv.a11y, "parent_role", lambda bus, svc, path: g["parent_role"])
+    monkeypatch.setattr(srv.a11y, "parent_role",
+                        lambda bus, svc, path, owner=None: g["parent_role"])
     return g
 
 

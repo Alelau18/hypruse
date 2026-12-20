@@ -323,6 +323,27 @@ def _prune_shots(d: Path, keep: int = 20) -> None:
 # None until the first refresh: with nothing known, every window would
 # look new, so the check is skipped rather than answered wrongly.
 _known_clients: set[str] | None = None
+# The windows the agent has been told about (a desktop listing, the refresh
+# at the start of an acting call, a launch's or a wait's answer), by address
+# without its 0x, each with the number the kept event feed stood at then (0
+# without one). The feed never answers a window_open wait with one of them:
+# their openwindow is no news, whether it was read before the telling or a
+# moment after it. A closewindow after the telling frees the address for
+# the next window Hyprland gives it (_EventPick). Rebuilt at every refresh.
+_told: dict[str, int] = {}
+
+
+def _told_key(address: Any) -> str:
+    return str(address or "").lower().removeprefix("0x")
+
+
+def _tell(addresses: Any, rebuild: bool = False) -> None:
+    """Count these windows as ones the agent was told about."""
+    global _told
+    feed = _feed["feed"] if _KEEP_FEED else None
+    seq = feed.seq if feed is not None and feed.alive else 0
+    new = {k: seq for a in addresses if (k := _told_key(a))}
+    _told = new if rebuild else {**_told, **new}
 
 
 def _note_clients(clients: Any = None) -> None:
@@ -341,6 +362,7 @@ def _note_clients(clients: Any = None) -> None:
         _adopt_late_launches(clients)
     # by window_key: a new window at an address a closed one held is new
     _known_clients = {k for c in clients if (k := hyprctl.window_key(c)) is not None}
+    _tell((c.get("address") for c in clients if isinstance(c, dict)), rebuild=True)
 
 
 def _adopt_late_launches(clients: list[Any]) -> None:
@@ -389,7 +411,10 @@ def _learn_client(window: Any) -> None:
     """A window the agent has now been told about (an openwindow result, a
     launch): a later window_open wait must not report it again. Takes the
     client, or an event's address, which is looked up for its window_key."""
-    if _known_clients is None or not window:
+    if not window:
+        return
+    _tell([window.get("address") if isinstance(window, dict) else window])
+    if _known_clients is None:
         return
     if not isinstance(window, dict):
         address = str(window).lower()
@@ -598,6 +623,13 @@ def zoom(
         sh = shots.get(shot)
         problem = _shot_problem(sh)
         if problem is not None:
+            if "is not on screen" in problem.text:
+                # zoom crops the screen, and a new screenshot of the window
+                # would be refused here the same way
+                raise trust.TrustError(
+                    f"window {sh.window} of shot {sh.id} is not on screen, and zoom crops "
+                    "the screen, so it cannot zoom there: read the window's controls with "
+                    "ui, or its detail from a screenshot of the window itself")
             raise trust.TrustError(f"{problem.text}; take a new screenshot")
         x, y = shots.to_global(sh, x, y)
         window = window or sh.window
@@ -1119,7 +1151,7 @@ def _ui_read(
             return got
         bus, frame, exact, owner, foreign = got
         with contextlib.suppress(Exception):  # a note only: never fails the read
-            if _gtk4(bus, frame[0]):
+            if exact is not None and _gtk4(bus, frame[0]):  # never asked of a foreign frame
                 _gtk4_windows.add(client["address"])
         # one element past the page says whether another page follows
         report: dict[str, Any] = {}
@@ -1711,6 +1743,40 @@ def _scroll_target(window: str, sh: shots.Shot | None, background: bool | None
     return client, bg.decide(client["address"] == _active_address(), background)
 
 
+def _scroll_reaches(client: dict[str, Any], x: float, y: float) -> None:
+    """A scroll aimed at a window with window= that runs on the screen is a
+    wheel turned at a point: refuse it unless that point is on the window
+    and the window is what the screen shows there. Without this the wheel
+    went to whatever window lay at the place of a hidden one, with "scroll
+    ok" as the reply."""
+    addr, cls = client["address"], client.get("class") or "the window"
+    (ax, ay), (aw, ah) = client["at"], client["size"]
+    if not (ax <= x < ax + aw and ay <= y < ay + ah):
+        raise ValueError(f"({x:.0f}, {y:.0f}) is not on {addr} ({cls}), which is at "
+                         f"({ax}, {ay}) and {aw}x{ah}; nothing was scrolled")
+    reason = None
+    if addr != _active_address():  # the window the human is in is on their screen
+        try:
+            monitors, clients = hyprctl.batch_query(["monitors", "clients"])
+        except Exception as exc:
+            raise trust.TrustError(
+                f"the desktop could not be read ({exc}), so whether {addr} is on screen is "
+                "unknown; nothing was scrolled") from None
+        reason = shot._hidden_reason(client, monitors or [], clients or [])
+    if reason is not None:
+        raise trust.TrustError(
+            f"{addr} ({cls}) is not on screen ({reason}), so a wheel turned at its place "
+            "would scroll whatever the screen shows there; nothing was scrolled. Pass "
+            "background=true to scroll it through its scroll bar, where it is")
+    other = trust.other_window_at(x, y, addr)
+    if other is not None:
+        raise trust.TrustError(
+            f"({x:.0f}, {y:.0f}) on {addr} ({cls}) is under {other.get('class') or '?'} "
+            f"({other.get('address')}), which would take the scroll; nothing was scrolled. "
+            "Pass background=true to scroll it through its scroll bar, or a point of it that "
+            "is not covered")
+
+
 def _scroll_in_background(
     client: dict[str, Any], x: float | None, y: float | None, dy: float, dx: float,
     mods: str, then: str, allow_auth: bool,
@@ -1720,8 +1786,8 @@ def _scroll_in_background(
     notch scrolls (GTK's page height to the power 2/3 per notch), then read
     back. A window not on screen is captured once after, by itself, since
     GTK 4 lays out a hidden window only when it draws, and until then its
-    controls keep their old positions."""
-    trust.guard_seat()
+    controls keep their old positions. No strict seat guard: nothing here
+    touches the seat (as click_ui and keyboard in the background)."""
     trust.guard_client(client)  # confinement (the agent's workspaces under the guarantee)
     trust.guard_auth_client(client, allow_auth)
     trust.guard_session_lock(True, allow_auth)
@@ -1911,6 +1977,7 @@ def _live_feed() -> events.EventFeed | None:
         except Exception:
             feed = None
         _feed.update(feed=feed, mark=None, used=set())
+        _told.clear()  # their numbers were the old feed's
         return feed
 
 
@@ -1969,7 +2036,8 @@ class _EventPick:
     """What a wait answers with among the events after a mark: the first
     that matches, or for window_open a window that opened after the mark and
     whose title, set after it mapped, matches. Events it answers with are
-    marked used, so a later wait never answers with them again. Called by
+    marked used, so a later wait never answers with them again, and a
+    window the agent was already told about (_told) never answers. Called by
     the feed under its own lock, with the events since the mark each time
     more arrive; it reads each event once."""
 
@@ -1984,8 +2052,14 @@ class _EventPick:
             if seq <= self.seen:
                 continue
             self.seen = seq
+            told = _told_key(payload.get("address"))
+            if name == "closewindow" and seq > _told.get(told, seq):
+                _told.pop(told, None)  # closed since the telling: the address is free
             if seq in self.used:
                 continue
+            if self.event == "window_open" and told in _told \
+                    and name in ("openwindow", "windowtitlev2"):
+                continue  # a window the agent was already told about
             if name in self.names and self.matcher(name, payload):
                 self.used.add(seq)
                 return seq, {"event": name, **payload}
@@ -2042,7 +2116,10 @@ def pointer(
     on a window other than the human's is refused (use click_ui there)
     unless background=false. A scroll aimed at another window (`window`,
     an address or selector, or a shot of it) sets its vertical scroll bar
-    through accessibility instead, with no pointer. A point from a shot is
+    through accessibility instead, with no pointer; where it runs on the
+    screen (the human's window, background mode off) it turns the wheel on
+    that window, refused when the window is hidden or covered there. A
+    point from a shot is
     refused, with a fresh capture, when its window moved, resized or was
     replaced, or the screen around a click or drag target changed since
     the shot."""
@@ -2050,20 +2127,10 @@ def pointer(
     safety.touch(f"pointer:{action}")
     _require_finite(x=x, y=y, to_x=to_x, to_y=to_y, scroll_dy=scroll_dy, scroll_dx=scroll_dx,
                     duration_ms=duration_ms, hold_ms=hold_ms)
-    # the cursor goes to the whole pixel: the guards check that one, not a
-    # point 0.4 px outside the window or the dialog they would refuse
-    x, y, to_x, to_y = (None if v is None else int(round(v)) for v in (x, y, to_x, to_y))
-    _note_clients()  # what wait_for(window_open) counts as already there
-    # an up with no point ends a hold hypruse made, where the cursor already
-    # is: a press that was allowed when it was made, so refusing its release
-    # before anything happens (the human moved, the session locked) would
-    # strand the button down. The pointer guard still runs right before
-    # that release, and a refusal releases it back where it was pressed
-    # instead (hinput.button_up). An up elsewhere is a move first and is
-    # guarded like one.
-    ending = action == "up" and x is None and y is None
     if window and action != "scroll":
         raise ValueError("window= aims a scroll; the other actions take x and y")
+    # before the refresh below, so a selector that matched a window new
+    # since the agent's last call says so (as keyboard and click_ui do)
     window = _select(window)
     sh = None
     problem = None
@@ -2074,15 +2141,39 @@ def pointer(
         x, y = shots.to_global(sh, x, y)
         if to_x is not None and to_y is not None:
             to_x, to_y = shots.to_global(sh, to_x, to_y)
+    # the cursor goes to the whole pixel: the guards check that one, not a
+    # point 0.4 px outside the window or the dialog they would refuse. After
+    # a shot's conversion, which gives fractions of a pixel
+    x, y, to_x, to_y = (None if v is None else int(round(v)) for v in (x, y, to_x, to_y))
+    _note_clients()  # what wait_for(window_open) counts as already there
+    # an up with no point ends a hold hypruse made, where the cursor already
+    # is: a press that was allowed when it was made, so refusing its release
+    # before anything happens (the human moved, the session locked) would
+    # strand the button down. The pointer guard still runs right before
+    # that release, and a refusal releases it back where it was pressed
+    # instead (hinput.button_up). An up elsewhere is a move first and is
+    # guarded like one.
+    ending = action == "up" and x is None and y is None
     if action == "scroll" and (window or (sh is not None and sh.window)):
         client, behind = _scroll_target(window, sh, background)
         if behind:
+            rect = (*client.get("at", (0, 0)), *client.get("size", (0, 0)))
+            if sh is not None and not window and sh.window_rect is not None \
+                    and tuple(rect) != tuple(sh.window_rect):
+                # its point picks the scroll bar: a window that moved or
+                # resized since the shot has its areas elsewhere
+                raise trust.TrustError(
+                    f"window {sh.window} moved or resized since shot {sh.id}, so the point "
+                    "no longer says which of its areas to scroll; nothing was scrolled: take "
+                    "a new screenshot, or pass window= with no point")
             _freshen(client)  # an action on a hidden window gives it frames, as keyboard does
             return _scroll_in_background(client, x, y, scroll_dy, scroll_dx, mods, then,
                                          allow_auth)
-        if window and (x is None or y is None):  # the human's own window: its middle
-            x = client["at"][0] + client["size"][0] // 2
-            y = client["at"][1] + client["size"][1] // 2
+        if window:
+            if x is None or y is None:  # the window's middle
+                x = client["at"][0] + client["size"][0] // 2
+                y = client["at"][1] + client["size"][1] // 2
+            _scroll_reaches(client, x, y)
     if sh is not None:
         # a window that is gone or off screen refuses before anything else:
         # its points lie on whatever the screen shows there now. Not an up:
@@ -2995,8 +3086,18 @@ def _send_chords(chords: list[tuple[str, str]], addr: str, named: bool = True,
 _DIALOG_KEYS = frozenset({"return", "kp_enter", "space", "code:36", "code:104", "code:65"})
 
 
-def _may_open_dialog(chords: list[tuple[str, str]]) -> bool:
-    return any("CTRL" in mods.split() or key.lower() in _DIALOG_KEYS for mods, key in chords)
+_SPACE_KEYS = frozenset({"space", "code:65"})
+
+
+def _may_open_dialog(chords: list[tuple[str, str]], typed: bool = False) -> bool:
+    """Whether these keys can press a control or run a shortcut that opens
+    a file chooser. In `typed` text a space is a character, not a press:
+    nearly every sentence has one, and while the rule is on, a chooser the
+    human opens themself goes to the agent's workspace too."""
+    return any(
+        "CTRL" in mods.split()
+        or (key.lower() in _DIALOG_KEYS and not (typed and key.lower() in _SPACE_KEYS))
+        for mods, key in chords)
 
 
 @contextlib.contextmanager
@@ -3036,7 +3137,7 @@ def _keyboard_in_background(
         chooser = False  # a GTK file chooser, whose location field completes as it is typed
         if bus is not None and frame is not None:
             try:
-                chooser = a11y.is_file_chooser(bus, *frame)
+                chooser = a11y.is_file_chooser(bus, *frame, owner=census.owner)
                 if field is None and complete and len(fields) > 1:
                     # of several, the one laid out where it can be seen is
                     # where text goes: a GTK file chooser shows its location
@@ -3046,9 +3147,6 @@ def _keyboard_in_background(
                     field = showing[0] if len(showing) == 1 else None
             except a11y.A11yError:
                 showing = None  # no accessibility: keys are the way in
-        among = any(f[2] == a11y.PASSWORD_ROLE for f in fields)
-        several = (f"one of its {len(fields)} text fields, and it does not say which has its "
-                   "focus,")
         # a typed path in a file chooser: a trailing newline opens it, as a key
         # pressed after the path went in whole
         enter = chooser and text.endswith("\n") and not any(
@@ -3059,7 +3157,7 @@ def _keyboard_in_background(
         layer = ""  # in a file chooser, the name of the box the field sits in
         if chooser and not keys_only and bus is not None and frame is not None:
             if field is not None:
-                layer = a11y.parent_name(bus, field[0], field[1])
+                layer = a11y.parent_name(bus, field[0], field[1], owner=census.owner)
             if (field is None and not showing) or "search" in layer.lower():
                 # no field shows (or the search field does): ctrl+l, the
                 # shortcut a person uses, shows the location field and
@@ -3068,27 +3166,27 @@ def _keyboard_in_background(
                 if client.get("xwayland"):
                     bg.refuse(_xwayland_keys(cls) + ", so the ctrl+l that shows its file "
                               "chooser's location field could land in the human's window")
+                # before the dry run, so a rehearsal refuses what the real run would
+                _refuse_other_layout(bg.refuse)
+                show_field = _layout_chords("key", "", "ctrl+l", kmap, layout, bg.refuse,
+                                            strict=kmap.loaded)
                 if journal.dry_run():
                     return _acted(f"{_DRY} press ctrl+l in {cls} to show the location field "
                                   f"of its file chooser, then set that field to {len(body)} "
                                   "characters through the accessibility interface"
                                   + (" and press Return" if enter else ""), then, window=addr)
-                _refuse_other_layout(bg.refuse)
-                _send_chords(_layout_chords("key", "", "ctrl+l", kmap, layout, bg.refuse,
-                                            strict=kmap.loaded), addr)
+                _send_chords(show_field, addr)
                 # GTK 3 makes an open dialog's location field when ctrl+l
                 # asks for it, so the fields listed before the key do not
                 # hold it: they are read again
                 fields, complete, showing = _fields_after_key(bus, frame, census.owner)
-                among = any(f[2] == a11y.PASSWORD_ROLE for f in fields)
-                several = (f"one of its {len(fields)} text fields, and it does not say which "
-                           "has its focus,")
                 # the fields as they are now, under the same rule as before the key
                 _refuse_password(_Census(bus, None, False, fields, complete, unsure), cls,
                                  moves_focus, allow_auth)
                 field = showing[0] if len(showing) == 1 else None
                 focused = False
-                layer = a11y.parent_name(bus, field[0], field[1]) if field is not None else ""
+                layer = (a11y.parent_name(bus, field[0], field[1], owner=census.owner)
+                         if field is not None else "")
                 if "search" in layer.lower():
                     field = None  # still the search field: refused below, never keyed
                 shown = "pressed ctrl+l to show its location field, then "
@@ -3128,13 +3226,6 @@ def _keyboard_in_background(
                     f"typed {len(text)} characters into {into} through the "
                     f"accessibility interface{paren}; {seen}{warning}",
                     then, window=addr, fallback=False)
-        if picked and among and not allow_auth:
-            # the keys below go to the control the app has focused, which it
-            # does not name, and a password field is among its fields
-            raise trust.TrustError(
-                f"{several} in {cls} is a password field; refusing to send it keys. "
-                "Pass allow_auth=true only if a human intends this credential entry."
-            )
         if keys_only:
             why = "newlines, tabs and backspaces are keys, so the whole text goes key by key"
         elif field is not None:
@@ -3176,7 +3267,9 @@ def _keyboard_in_background(
     if journal.dry_run():
         return _acted(f"{_DRY} send {what} to {addr} with sendshortcut", then, window=addr)
     seat = _seat_now()
-    with _dialog_scope(client, _may_open_dialog(chords)) as scope:
+    # keys that can open a file chooser arm the rule that keeps it off the
+    # human's screen (a space in typed text does not: _may_open_dialog)
+    with _dialog_scope(client, _may_open_dialog(chords, typed=action == "type")) as scope:
         _send_chords(chords, addr)
     untouched, warning = _seat_report(seat)
     paren = " (the human's focus untouched)" if untouched else ""
@@ -3230,27 +3323,6 @@ def _fields_after_key(
     return fields, complete, showing
 
 
-def _refuse_password_typing(
-    field: tuple[str, str, int] | None, fields: list[tuple[str, str, int]], unsure: bool,
-    among: bool, several: str, cls: str, allow_auth: bool,
-) -> None:
-    """Refuse typing into a password field without allow_auth: the field the
-    text would go into, or, when the app names none, any of its fields."""
-    password = (field is not None and field[2] == a11y.PASSWORD_ROLE) or (
-        field is None and among)
-    if not password or allow_auth:
-        return
-    picked = field is not None and len(fields) > 1
-    where = ("the only showing text field" if picked
-             else "the focused field" if field is not None
-             else "a text field it cannot place" if unsure
-             else several)
-    raise trust.TrustError(
-        f"{where} in {cls} is a password field; refusing to type into it. "
-        "Pass allow_auth=true only if a human intends this credential entry."
-    )
-
-
 # How long a file chooser gets between its location field being set and the
 # Return that opens the path. GTK 3 drops a Return that comes right after
 # the text changed: in a hidden GTK 3.24.52 dialog it was ignored up to
@@ -3277,10 +3349,15 @@ def _set_chooser_location(
         bg.refuse(_xwayland_keys(cls) + ", so the Return after the path could land in the "
                   "human's window", "type the path without its trailing newline, then press "
                   "the chooser's Open button with click_ui")
+    # before the dry run, so a rehearsal refuses what the real run would
+    chords: list[tuple[str, str]] = []
+    if enter:
+        _refuse_other_layout(bg.refuse)
+        chords = _layout_chords("key", "", "Return", kmap, layout, bg.refuse,
+                                strict=kmap.loaded)
     if journal.dry_run():
         return _acted(f"{_DRY} {shown}set {where} to {len(text)} characters through the "
                       f"accessibility interface{ret}", then, window=addr)
-    chords = _layout_chords("key", "", "Return", kmap, layout, bg.refuse) if enter else []
     seat = _seat_now()
     before = a11y.text_of(bus, field[0], field[1])
     if not a11y.set_text(bus, field[0], field[1], text):
@@ -3363,7 +3440,8 @@ def _click_in_background(
         role = now["role_num"]
         if role == a11y.COMBO_BOX_ROLE or (
                 role == a11y.TOGGLE_ROLE
-                and a11y.parent_role(bus, svc, path) == a11y.COMBO_BOX_ROLE):
+                and a11y.parent_role(bus, svc, path, owner=a11y.Owner(
+                    bus, svc, client.get("pid"))) == a11y.COMBO_BOX_ROLE):
             # a GTK 4 DropDown's list is an xdg_popup, and Hyprland gives a
             # grabbing popup the seat's keyboard until it closes
             bg.refuse("GTK 4 opens its list as a popup that takes the human's keyboard "
@@ -5263,10 +5341,12 @@ def wait_for(
     # neither a later wait nor the kept feed answers with it again
     already, matcher, targets = _wait_plan(event, needle)
     if already is not None:
-        _use_window_events(feed, mark, used, already.get("address"))
-        return already
+        return already  # (an opened window was counted as told: _learn_client)
     pick = _EventPick(event, names, matcher, used)
-    if feed is not None and mark is not None:
+    # a filtered window_close waits for the windows open now, by address:
+    # a close from before this call was of an earlier window at that address
+    since = begin if mark is None or targets is not None else mark
+    if feed is not None and mark is not None and targets is None:
         # what arrived after the agent's last action and before this call
         got = feed.wait(mark, pick, 0)
         if got is not None:
@@ -5277,7 +5357,7 @@ def wait_for(
         # closed, or a window that mapped, while the filter was resolved is
         # in it: no second look at the desktop is needed here
         with _lock_released():
-            got = feed.wait(begin if mark is None else mark, pick, timeout_s)
+            got = feed.wait(since, pick, timeout_s)
         if got is not None:
             return _wait_answer(got[1])
         if not feed.alive:
@@ -5318,19 +5398,6 @@ def _wait_answer(hit: dict[str, Any]) -> dict[str, Any]:
         return hit
     _learn_client(hit.get("address"))
     return _opened("openwindow", {k: v for k, v in hit.items() if k != "event"})
-
-
-def _use_window_events(feed: events.EventFeed | None, mark: int | None, used: set[int],
-                       address: Any) -> None:
-    """The pre-check answered with this window (_already_satisfied), so the
-    kept feed's own events about its opening never answer a later wait."""
-    if feed is None or mark is None or not address:
-        return
-    want = str(address).lower().removeprefix("0x")
-    for seq, name, payload in feed.since(mark):
-        if name in ("openwindow", "windowtitlev2") and str(
-                payload.get("address", "")).lower().removeprefix("0x") == want:
-            used.add(seq)
 
 
 def _launched_by_agent(window: dict[str, Any]) -> bool:
@@ -5736,8 +5803,10 @@ _SEQ_CLOSED: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def _step_problem(step: dict[str, Any]) -> str | None:
-    """Why a step cannot run whatever the desktop looks like, or None."""
+def _step_problem(step: dict[str, Any], values: bool = True) -> str | None:
+    """Why a step cannot run whatever the desktop looks like, or None.
+    Not `values`: its op, action and event only, for the pass that runs
+    before the step's arguments are checked against its tool's types."""
     op = step.get("op")
     if op == "sleep":
         return None  # its `ms` is checked with the step's other arguments
@@ -5750,6 +5819,8 @@ def _step_problem(step: dict[str, Any]) -> str | None:
         return f"a {op} step needs {key}: {'|'.join(allowed)}"
     if step[key] not in allowed:
         return f"unknown {key} {step[key]!r} for a {op} step: {'|'.join(allowed)}"
+    if not values:
+        return None
     if op == "wait_for":
         # the wait's own refusals (a match on an event with no fields), as
         # _seq_wait_for reads the step
@@ -5867,11 +5938,12 @@ def _pointer_step_problem(step: dict[str, Any], desk: _Desk) -> str | None:
     return None
 
 
-def _window_problem(window: Any, desk: _Desk) -> str | None:
+def _window_problem(window: Any, desk: _Desk, active_ok: bool = True) -> str | None:
     """A window a step names: an address, of a window that exists. A
     selector is resolved at the step's own turn: the window it means may be
-    one an earlier step opens."""
-    if hyprctl.is_selector(str(window)):
+    one an earlier step opens. "active" passes where the step's tool takes
+    it (not keyboard, which refuses it)."""
+    if hyprctl.is_selector(str(window)) or (active_ok and window == "active"):
         return None
     try:
         _addr(str(window))
@@ -5898,7 +5970,7 @@ def _keyboard_step_problem(step: dict[str, Any], desk: _Desk) -> str | None:
     window = step.get("window")
     if not window:
         return None
-    problem = _window_problem(window, desk)
+    problem = _window_problem(window, desk, active_ok=False)
     if problem is not None:
         return problem
     client = desk.client(str(window))
@@ -5950,7 +6022,7 @@ def _check_structure(steps: list[Any]) -> None:
     missing or unknown action or event, in any step. A step that is not an
     object is left to _checked_step, which says so."""
     for i, step in enumerate(steps):
-        problem = _step_problem(step) if isinstance(step, dict) else None
+        problem = _step_problem(step, values=False) if isinstance(step, dict) else None
         if problem is not None:
             raise ValueError(f"step {i}: {problem}; nothing was done")
 
@@ -6617,7 +6689,9 @@ def _server(**kwargs: Any) -> Any:
 def build_app() -> Any:
     """The MCP application with the tools registered for this mode.
     Observation tools are annotated read-only and closed-world (they read
-    the local desktop and change nothing); acting tools are annotated
+    the local desktop; the one thing they set is render_unfocused, with the
+    hypruse-fresh tag, on a hidden window they read, so that it keeps
+    drawing: _freshen, never in read-only mode); acting tools are annotated
     destructive, since a click or a keypress can do anything the user
     could.
 

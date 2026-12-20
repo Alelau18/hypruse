@@ -586,6 +586,47 @@ All notable changes to this project are documented here. The format follows
   - Not taken: the test guard on the hyprctl binary (the fork has no
     binary route), and 0.17's Chromium-hint-free "no tree" message (the
     fork's hint stays, now left out when the read shows a page is there).
+- **From the review of the merge** (one Mythos pass, 16 findings, all in
+  code the merge brought in or combined):
+  - A point from a shot is rounded to the pixel the cursor goes to before
+    any guard sees it. 0.17 converts after the fork's rounding, so the
+    guards checked a point half a pixel inside a window while the click
+    went to the first pixel outside it.
+  - `wait_for(window_open)` no longer reports a window the agent was told
+    about: one a `launch` returned, one `desktop` listed, one a sequence's
+    wait step or an earlier wait answered with. The kept feed's
+    `openwindow` for it is no news; a close since the telling frees the
+    address for the next window.
+  - A filtered `window_close` is not answered by the close of an earlier
+    window that had the same address.
+  - `pointer(action="scroll", window=X)` on the screen (background mode
+    off, `background=false`, the human's own window) is refused when X is
+    not on screen, when the point is not on X, or when another window is
+    over it there. It scrolled whatever lay at X's place and said "scroll
+    ok".
+  - A background scroll from a shot of a window that moved or resized is
+    refused; the strict seat guard no longer refuses a background scroll;
+    a selector in `pointer(window=)` carries the note for a window new
+    since the agent's last call.
+  - Typed text arms the file-chooser rule only for a newline, not for a
+    space. While the rule is on, a chooser the human opens themself also
+    goes to the agent's workspace (0.17's stated limit), and nearly every
+    typed sentence has a space.
+  - An infinite `NActions` or `ChildCount` reads as "not there" (it raised
+    `OverflowError` out of every read of that app); `parent_name`,
+    `parent_role` and `is_file_chooser` never ask an object another app
+    owns; a frame not proven to be the window's is not asked its toolkit.
+  - A sequence step may name `window="active"` where its tool takes it; the
+    first pass over the steps reads only op, action and event, so a value
+    is read after its type is checked; a file chooser's dry run refuses
+    what the real run would (the keyboard's layout); `zoom(shot=)` of a
+    hidden window says what to do instead; dead code from 0.17's password
+    path is gone.
+  - Left as it is: a press or a key combo that can open a chooser still
+    arms the rule for up to 15 s while no portal chooser has been seen
+    (0.17's design for a portal that starts cold), and reading a hidden
+    window (`ui`, `marks`, `screenshot`) turns `render_unfocused` on for
+    it, which `build_app`'s docstring now says.
 - **Fixed with the merge:** `replay --execute` printed a result's later
   lines after its first, as text (`\n`), since the line was cut after the
   fork's escaping; and a walk no longer asks a root it does not own for

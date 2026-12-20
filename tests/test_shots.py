@@ -151,8 +151,10 @@ def test_a_zoom_shots_pixels_are_finer(monkeypatch, clicks):
     _desk(monkeypatch)
     sh = shots.add(kind="zoom", origin=(300, 200), size=(480, 360), scale=2.0, image=(960, 720),
                    views=shots.views_of(MONITORS, (300, 200, 480, 360)))
-    srv.pointer("drag", x=100, y=60, to_x=101, to_y=61, shot=sh.id)
-    assert clicks == [("drag", 350.0, 230.0, 350.5, 230.5)]
+    srv.pointer("drag", x=100, y=60, to_x=103, to_y=63, shot=sh.id)
+    # half a logical pixel each, then to the whole pixel the cursor goes to
+    # and the guards check
+    assert clicks == [("drag", 350, 230, 352, 232)]
 
 
 def test_global_coordinates_work_as_before(monkeypatch, clicks):
