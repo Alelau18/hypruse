@@ -61,7 +61,8 @@ def test_the_rules_an_agent_cannot_look_up_are_all_there():
                  "call `click_ui` FIRST",
                  "click_ui(mark=N)", "then='ui'", "`wait_for`", "`sequence`",
                  "bare focus change", "do NOT trigger compositor binds",
-                 "global = geometry[:2] + image_pixel / scale", "any downscaling",
+                 "pass shot= with image pixels", "click from the zoom's shot",
+                 "event='ui'", "since your last action", "how far delivery got",
                  "`zoom`",
                  "stable=true", "class:REGEX, title:REGEX", "pid:N", "exactly one window",
                  "an app that restarts", "SHARED with the human", "keyboard(window=...)"):

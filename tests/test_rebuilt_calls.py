@@ -85,14 +85,14 @@ def test_a_steps_string_flag_is_the_boolean_it_spells(monkeypatch, quiet_sequenc
     srv.sequence([{"op": "click_ui", "name": "Allow", "window": "0xabc", "allow_auth": flag,
                    "background": flag}], then="none")
     assert seen == [{"name": "Allow", "window": "0xabc", "allow_auth": means,
-                     "background": means}]
+                     "background": means, "then": "none"}]
     assert type(seen[0]["allow_auth"]) is bool
 
 
 def test_a_steps_numbers_are_numbers(monkeypatch, quiet_sequence):
     seen = _recording(monkeypatch, "pointer")
     srv.sequence([{"op": "pointer", "action": "move", "x": "10", "y": 20}], then="none")
-    assert seen == [{"action": "move", "x": 10.0, "y": 20.0}]
+    assert seen == [{"action": "move", "x": 10.0, "y": 20.0, "then": "none"}]
 
 
 @pytest.mark.parametrize("bad", [
@@ -190,7 +190,8 @@ def test_replay_runs_the_plan_it_printed(tmp_path, replaying, capsys):
     assert cli.replay([str(path)]) == 0
     assert "click_ui name=Allow window=0xabc allow_auth=True" in capsys.readouterr().out
     assert execute(path, "--yes") == 0
-    assert replaying == [("click_ui", {"name": "Allow", "window": "0xabc", "allow_auth": True})]
+    assert replaying == [("click_ui", {"name": "Allow", "window": "0xabc", "allow_auth": True,
+                                       "then": "none"})]
     assert replaying[0][1]["allow_auth"] is True
 
 

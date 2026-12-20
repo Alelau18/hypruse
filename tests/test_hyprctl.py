@@ -811,7 +811,7 @@ def test_free_text_in_a_dispatch_never_becomes_a_batch(hyprland, monkeypatch, pr
     assert request.startswith(b"/dispatch ") and b"[[BATCH]]" not in request
 
 
-def test_a_window_class_in_a_notice_never_becomes_a_batch(hyprland, monkeypatch):
+def test_a_window_class_in_a_notice_never_becomes_a_batch(hyprland, monkeypatch, real_notify):
     # V2: HYPRUSE_MARK put a launched app's class into `hyprctl notify`
     monkeypatch.setenv("HYPRUSE_MARK", "1")
     from hypruse import trust

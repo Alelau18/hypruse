@@ -300,7 +300,7 @@ def test_the_decorator_preserves_the_signature():
         "action", "x", "y", "button", "to_x", "to_y",
         "scroll_dy", "scroll_dx", "double", "triple", "mods", "duration_ms", "steps", "hold_ms",
         "then", "allow_auth",
-        "background",
+        "background", "shot", "window",
     ]
     assert srv.pointer.__doc__ and "Mouse in global coordinates" in srv.pointer.__doc__
 

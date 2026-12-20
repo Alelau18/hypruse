@@ -707,7 +707,7 @@ def _skip(value: Any) -> bool:
 # One holding anything but a boolean was recorded unvalidated and must not
 # print as the flag it looks like: "false" passed every guard as true.
 _FLAGS = frozenset({"allow_auth", "background", "double", "triple", "stop_on_change", "stable",
-                    "lossless", "actionable"})
+                    "lossless", "actionable", "gone"})
 
 
 def _defaults(tool: Any) -> dict[str, Any]:
@@ -902,10 +902,31 @@ def _unidentified(entries: list[dict[str, Any]]) -> list[Any]:
     return [e.get("seq") for e in entries if _unkeyed(e)]
 
 
+# The replayable tools that take `then`
+_TAKES_THEN = ("pointer", "keyboard", "click_ui", "hypr", "use_bind")
+
+
 def _replay_args(entry: dict[str, Any]) -> dict[str, Any]:
-    """The recorded call, minus the `then=` observation (replay reports
-    its own progress and a snapshot per step would bury it)."""
-    return {k: v for k, v in _args_of(entry).items() if k != "then"}
+    """The recorded call with no `then=` observation: replay reports its own
+    progress, and a snapshot or a capture of the screen per step would bury
+    it. `then` is set to "none" rather than dropped, so a tool whose default
+    observes still observes nothing here."""
+    args = {k: v for k, v in _args_of(entry).items() if k != "then"}
+    if entry.get("tool") in _TAKES_THEN:
+        args["then"] = "none"
+    return args
+
+
+def _head_line(result: Any) -> str:
+    """The first line of a tool result's head: the str itself, or the text
+    of the first block of a list, never the repr of the blocks (which would
+    carry an image's base64 or an observation's values to the terminal)."""
+    if isinstance(result, list):
+        head = getattr(result[0], "text", "") if result else ""
+    else:
+        head = result if isinstance(result, str) else str(result)
+    lines = head.splitlines()  # before _safe, which writes a line break as text
+    return _safe(lines[0]) if lines else ""
 
 
 def _validated(entry: dict[str, Any]) -> dict[str, Any]:
@@ -967,6 +988,11 @@ def _unreplayable(entries: list[dict[str, Any]]) -> list[str]:
             # replay has no numbering to resolve `mark` against
             mark = _safe(args["mark"])
             reasons.append(f"seq {seq}: click_ui(mark={mark}) needs a live marks capture")
+        elif tool == "pointer" and args.get("shot") or tool == "sequence" and any(
+                isinstance(step, dict) and step.get("shot") for step in args.get("steps") or []):
+            # a shot's transform lives in the process that took it, and its
+            # pixels show a screen that is gone
+            reasons.append(f"seq {seq}: a point from a shot needs a live screenshot")
         elif tool == "clipboard" and not _flag_on("HYPRUSE_CLIPBOARD"):
             # the clipboard tool is opt-in on the SERVER; replay must not
             # be the way around that gate
@@ -1188,8 +1214,7 @@ def replay(argv: list[str]) -> int:
                   "through the journal")
             return 1
         done += 1
-        head = _safe(result if isinstance(result, str) else str(result)).splitlines()
-        print(f"  {seq:>5}  {_safe(entry.get('tool'))}: {head[0] if head else ''}")
+        print(f"  {seq:>5}  {_safe(entry.get('tool'))}: {_head_line(result)}")
     print(f"\nreplayed {done} action(s)")
     return 0
 
@@ -1206,18 +1231,20 @@ server; for agents that run commands). Observation, works in read-only mode:
   desktop                        monitors, workspaces, windows, active, cursor, layers
   screenshot [--window ADDR] [--region x,y,WxH] [--scale F] [--stable] [--lossless]
              [--out PATH]
-  zoom X Y [--size WxH] [--window ADDR] [--stable] [--lossless] [--out PATH]
+  zoom X Y [--shot sN] [--size WxH] [--window ADDR] [--stable] [--lossless] [--out PATH]
   ui [--window ADDR] [--name TEXT] [--all]
   marks [--window ADDR] [--name TEXT] [--out PATH]
   binds
   wait_for EVENT [--match TEXT] [--timeout S]
+  wait_for ui --match NAME [--window ADDR] [--gone] [--timeout S]
 Acting (refused with exit 3 under HYPRUSE_READONLY; all take --dry-run, which
 rehearses; all but launch and clipboard take --then none|desktop|ui|screenshot,
 which appends the effect; pointer, keyboard and click_ui take --allow-auth):
   pointer move X Y | click [X Y] [--button B] [--double|--triple] [--mods M] [--hold-ms MS]
           | drag X Y TO_X TO_Y [--button B] [--mods M] [--duration-ms MS] [--steps N]
-          | scroll DY [DX] [--at X Y] [--mods M]
-          (down and up hold a button across steps: in a sequence only)
+          | scroll DY [DX] [--at X Y] [--mods M] [--window ADDR]
+          (--shot sN: the points are pixels of that capture; down and up hold a
+          button across steps: in a sequence only)
   keyboard type TEXT|- [--window ADDR] | key COMBO [--window ADDR]
   click_ui NAME [--window ADDR] [--index I] [--button B] [--double]   or   click_ui --mark N
            either one also takes --value N or --text TEXT|- to set the control instead

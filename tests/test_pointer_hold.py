@@ -269,7 +269,7 @@ def test_a_sequence_that_stops_before_its_up_releases_the_button(tool, monkeypat
     steps = [
         {"op": "pointer", "action": "down", "x": 1, "y": 1},
         {"op": "pointer", "action": "move", "x": 50, "y": 50},
-        {"op": "pointer", "action": "drag", "x": 1, "y": 1},  # raises: no to_x, to_y
+        {"op": "pointer", "action": "drag", "x": 1, "y": 1, "to_x": 2, "to_y": 2},  # refused: held
         {"op": "pointer", "action": "up"},
     ]
     out = srv.sequence(steps, then="none")
@@ -306,7 +306,8 @@ def test_a_stopped_sequence_does_not_claim_a_release_that_failed(tool, monkeypat
     monkeypatch.setattr(hinput, "button_up", lost)
     hinput._down = hinput._held_button = None  # the run's own press, below
     out = srv.sequence([{"op": "pointer", "action": "down"},
-                        {"op": "pointer", "action": "drag", "x": 1, "y": 1}], then="none")
+                        {"op": "pointer", "action": "drag", "x": 1, "y": 1, "to_x": 2,
+                         "to_y": 2}], then="none")
     assert "the left button is still held" in out and hinput.held_down() == "left"
 
 
@@ -470,7 +471,8 @@ def test_a_hold_from_before_the_sequence_is_left_alone(tool, monkeypatch):
         srv.events.EventError("no socket")))
     srv.pointer("down")  # the caller's own hold, from an earlier call
     out = srv.sequence([{"op": "pointer", "action": "move", "x": 5, "y": 5},
-                        {"op": "pointer", "action": "drag", "x": 1, "y": 1}], then="none")
+                        {"op": "pointer", "action": "drag", "x": 1, "y": 1, "to_x": 2,
+                         "to_y": 2}], then="none")
     assert ("up", None, None, "left") not in tool["input"]
     assert hinput.held_down() == "left" and "released" not in out
 
@@ -483,7 +485,8 @@ def test_a_button_released_and_pressed_again_in_the_run_is_released(tool, monkey
     srv.pointer("down")
     out = srv.sequence([{"op": "pointer", "action": "up"},
                         {"op": "pointer", "action": "down", "x": 9, "y": 9},
-                        {"op": "pointer", "action": "drag", "x": 1, "y": 1}], then="none")
+                        {"op": "pointer", "action": "drag", "x": 1, "y": 1, "to_x": 2,
+                         "to_y": 2}], then="none")
     assert "released the left button a down step held" in out and hinput.held_down() is None
 
 

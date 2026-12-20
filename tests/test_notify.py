@@ -5,7 +5,12 @@ character in it can start another, so nothing is stripped from it: a path in
 a notice keeps its slashes.
 """
 
+import pytest
+
 from hypruse import hyprctl
+
+# conftest blocks hyprctl.notify; these tests stub hyprctl._run under it
+pytestmark = pytest.mark.usefixtures("real_notify")
 
 
 def _capture(monkeypatch):
