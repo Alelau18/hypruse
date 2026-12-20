@@ -537,6 +537,39 @@ All notable changes to this project are documented here. The format follows
   finds it is the monitor layout's top-left corner, not (0, 0), and a
   layout with no monitor at that corner is refused rather than guessed.
 
+### Changed since the 0.17.0 merge
+- **A read no longer keeps one of your hidden windows drawing.** 0.17 turns
+  `render_unfocused` on for any hidden window hypruse reads (`ui`, `marks`,
+  a window `screenshot`, `wait_for(event="ui")`), and Hyprland then sends
+  it frames until it closes, at `misc:render_unfocused_fps`. Now a read
+  does that only for a window of an app the agent opened or one on an
+  agent workspace. Acting on a window (`click_ui`, `keyboard(window=)`, a
+  background scroll) enrolls it as before. A page missing from the tree of
+  a hidden window that was not enrolled is still fetched by one capture.
+- **The file chooser rule is on for 2 s, not 15, when the portal is up.**
+  hypruse counted the portal as cold until it had seen a chooser itself,
+  so every new server started with Hyprland's 15 s window. It now reads
+  which backend draws this session's file choosers (`portals.conf`, as
+  xdg-desktop-portal reads it) and asks the session bus, before the press,
+  whether that backend and the portal own their names; when they do, the
+  rule goes off about 2 s after a press that opened nothing, as long as
+  the hypruse that pressed is still running then (a one-shot CLI verb is
+  not: Hyprland's 15 s ends its rule). (Before the
+  press: a backend the press itself starts owns its name long before its
+  first chooser maps.) A real GTK portal chooser mapped 0.21 s after its
+  window asked on the test machine.
+- **A chooser the rule sends to the agent's workspace is said on your
+  screen.** The rule cannot tell your chooser from the agent's, so one you
+  open while it is on goes to the agent's workspace too. Hyprland now shows
+  a notice for 8 s whenever that happens, from the same Lua handler that
+  ends the rule: "hypruse: a file dialog opened where an agent is working,
+  not in front of you. If you just asked for one yourself, it is on
+  workspace 99" (the workspace the chooser is on). Moving your chooser back
+  by reading who asked on the session bus was built and reviewed, then
+  dropped: Hyprland exposes no parent for a window, in a rule or in Lua,
+  so it took a bus monitor, title matching and process-tree rules for what
+  is a 2 s window.
+
 ### Merged from upstream
 - **Upstream 0.17.0**, listed below under its own version: shot ids
   (`shot="s3"` with a point in the image's own pixels on `pointer`, `zoom`

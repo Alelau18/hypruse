@@ -217,7 +217,7 @@ def test_a_failed_read_is_tried_again(tree, monkeypatch):
 
 def test_a_hidden_window_is_enrolled_before_the_first_read(tree, monkeypatch):
     order = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: order.append("enroll"))
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: order.append("enroll"))
     state = tree(([_el("Saved")], {}))
     real = srv.a11y.find_elements
     monkeypatch.setattr(srv.a11y, "find_elements",

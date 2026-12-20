@@ -22,14 +22,33 @@ is left to Hyprland: the chooser or the timer ends it. Scopes are counted
 per workspace: an older scope's end never switches off a newer one.
 
 The limit: no rule property tells an agent's request from a human's (the
-window's parent and the requesting process are not matchable), so a chooser
-the human opens while a scope is armed lands on the agent's workspace too.
+window's parent and the requesting process are not matchable, in a rule or
+in Lua: a window object carries what `hyprctl clients` does), so a chooser
+the human opens while a scope is armed is sent to the agent's workspace
+too. Two things keep that small and visible:
+
+- The scope is ended after 2 s as soon as the portal is known to be up:
+  when a portal window was seen, or when the backend that draws this
+  session's file choosers (portals.conf) and the portal itself owned their
+  bus names BEFORE the press, which is asked of the session bus then. Only
+  a portal that still has to start gets Hyprland's 15 s.
+- Whenever a scope sends a chooser to the agent's workspace, Hyprland shows
+  a notice on the human's screen saying where a file dialog went (from the
+  same Lua handler that ends the scope, so it needs no hypruse process).
+  A chooser of theirs that was caught is never silently gone.
+
+Telling the two apart from the request on the session bus (who called
+org.freedesktop.portal.FileChooser) and moving the human's chooser back
+was built and dropped: it took a bus monitor, title matching and
+process-tree rules, for a 2 s window.
+
 A hyprland.conf session gets nothing new: hyprlang has no per-rule removal
 and no timer.
 """
 
 from __future__ import annotations
 
+import configparser
 import contextlib
 import itertools
 import os
@@ -37,9 +56,10 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from hypruse import hyprctl
+from hypruse import dbuswire, hyprctl
 
 # the portal backends that draw file choosers, as their windows' classes
 PORTAL_CLASSES = ("xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome",
@@ -50,6 +70,13 @@ _CLASS_MATCH = ("^(xdg-desktop-portal-gtk|xdg-desktop-portal-gnome|"
 # Hyprland's own end of a scope: covers a cold portal start (8.1 s seen on a
 # lightly loaded host) with room for a busy one
 GUARD_MS = 15000
+# what Hyprland shows the human when a scope sent a chooser to the agent's
+# workspace (the workspace the chooser is on follows the text), and for how
+# long. "Not in front of you": the agent's workspace can be one a second
+# monitor shows
+NOTICE = ("hypruse: a file dialog opened where an agent is working, not in front of you. "
+          "If you just asked for one yourself, it is on workspace ")
+NOTICE_MS = 8000
 END_AFTER_S = 2.0  # hypruse's end of a scope after the press returned, once the portal is warm
 # workspace selectors a rule is given; anything else is not armed
 _SELECTOR = re.compile(r"^(?:[1-9][0-9]*|(?:name|special):[A-Za-z0-9_.+-]{1,64})$")
@@ -72,6 +99,10 @@ class Scope:
     feed: Any = None
     mark: int = 0
     before: frozenset[str] | None = None
+    ended: bool = False  # hypruse ended it
+    # the portal was up BEFORE the press: asked then, since a backend the
+    # press itself starts owns its name long before its first chooser maps
+    warm: bool = False
 
 
 def selector(ws: Any) -> str | None:
@@ -122,7 +153,15 @@ def _arm_code(ws: str, sid: str) -> str:
         f"sub = hl.on({q('window.open')}, function(w)",
         "if done or not classes[w.class] then return end;",
         "local key = tostring(w.stable_id); if HYPRUSE_DLG_SEEN[key] then return end;",
-        "HYPRUSE_DLG_SEEN[key] = true; finish(); end);",
+        "HYPRUSE_DLG_SEEN[key] = true; finish();",
+        # the rule cannot tell whose chooser it was: say on the human's screen
+        # where one went (after finish, and never a reason for it to fail).
+        # Where the window IS, when Hyprland says: with scopes armed for two
+        # workspaces, or a rule of the human's own, that need not be `ws`
+        "local at = ws; pcall(function() local n = w.workspace.name;",
+        f"if type(n) == {q('string')} and n ~= {q('')} then at = n end end);",
+        f"pcall(function() hl.notification.create({{ text = {q(NOTICE)} .. at, "
+        f"timeout = {NOTICE_MS}, color = {q('rgb(ffb86c)')} }}) end); end);",
         # the rule goes on last: an error before here (hl.timer or hl.on)
         # fails the eval with nothing switched on and nothing counted
         "r:set_enabled(true); HYPRUSE_DLG_N[ws] = (HYPRUSE_DLG_N[ws] or 0) + 1;",
@@ -159,11 +198,14 @@ def arm(client: dict[str, Any], feed: Any = None) -> Scope | None:
     if ws is None:
         return None
     sid = f"{os.getpid()}-{next(_ids)}"
+    # asked before the rule goes on: a bus that answers slowly must not add
+    # its seconds to the time the rule is on
+    warm = _warm or backend_running()
     try:
         hyprctl.eval_lua(_arm_code(ws, sid))
     except hyprctl.HyprctlError:
         return None
-    scope = Scope(sid, ws)
+    scope = Scope(sid, ws, warm=warm)
     if feed is not None and getattr(feed, "alive", False):
         scope.feed, scope.mark = feed, feed.seq
         if not _warm and any(_portal_opened(name, p) for _seq, name, p in feed.since(0)):
@@ -192,6 +234,7 @@ def end(scope: Scope | None) -> None:
     does nothing."""
     if scope is None:
         return
+    scope.ended = True
     with contextlib.suppress(Exception):
         hyprctl.eval_lua(_end_code(scope.sid))
 
@@ -215,7 +258,9 @@ def release(scope: Scope | None, delay: float = END_AFTER_S) -> None:
 
 
 def _end_if_warm(scope: Scope) -> None:
-    if opened(scope) or _warm:  # opened() learns a chooser that mapped
+    # opened() learns a chooser that mapped; a portal that was up before the
+    # press has nothing left to start
+    if opened(scope) or _warm or scope.warm:
         end(scope)
 
 
@@ -249,3 +294,117 @@ def note(scope: Scope | None) -> str:
     workspace N", once per workspace."""
     where = list(dict.fromkeys(w for w in opened(scope) if w))
     return "".join(f"; a file chooser opened on workspace {w}" for w in where)
+
+
+# --- is the portal up ----------------------------------------------------------------
+#
+# xdg-desktop-portal picks the backend for each interface from portals.conf(5):
+# the first of <desktop>-portals.conf (for each name in XDG_CURRENT_DESKTOP)
+# and portals.conf found in the configuration directories, then in the data
+# directories; its [preferred] section names backends for an interface, or by
+# default, and the first named one whose .portal file lists the interface is
+# used. Read the same way here, to learn whose bus name to ask about.
+
+_FILE_CHOOSER_IMPL = "org.freedesktop.impl.portal.FileChooser"
+_BUS = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+_backend: list[str | None] = []  # the lookup's answer, once made
+
+
+def _session_bus() -> str:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path={runtime}/bus"
+
+
+def _dirs(var: str, default: str) -> list[Path]:
+    return [Path(p) for p in (os.environ.get(var) or default).split(":") if p]
+
+
+def _data_dirs() -> list[Path]:
+    home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return [home, *_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share")]
+
+
+_SYSCONF = Path("/etc")
+
+
+def _conf_file() -> Path | None:
+    own = os.environ.get("XDG_DESKTOP_PORTAL_DIR")
+    home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    # XDG_DESKTOP_PORTAL_DIR stands in for every other directory
+    where = ([Path(own)] if own else
+             [d / "xdg-desktop-portal" for d in (home, *_dirs("XDG_CONFIG_DIRS", "/etc/xdg"),
+                                                 _SYSCONF, *_data_dirs())])
+    desktops = [d.lower() for d in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":") if d]
+    for base in where:
+        for name in [*(f"{d}-portals.conf" for d in desktops), "portals.conf"]:
+            path = base / name
+            if path.is_file():
+                return path
+    return None
+
+
+def _ini(path: Path) -> configparser.ConfigParser:
+    """A key file as GKeyFile reads it: `key=value` lines only. One with a
+    `key: value` line, which configparser would take, does not load there,
+    and xdg-desktop-portal skips the whole file: so does this (ValueError).
+    An indented line is a line like any other there, not the continuation of
+    the value above it that configparser makes of it: the indent goes first."""
+    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    for text in lines:
+        if text and not text.startswith(("#", "[")) and "=" not in text.split(":", 1)[0]:
+            raise ValueError(f"{path}: not a key file line: {text[:40]!r}")
+    parser = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",),
+                                       comment_prefixes=("#",))
+    parser.optionxform = str  # type: ignore[assignment]  # keys are interface names: keep their case
+    parser.read_string("\n".join(lines), source=str(path))
+    return parser
+
+
+def _portal_file(name: str) -> Path | None:
+    own = os.environ.get("XDG_DESKTOP_PORTAL_DIR")
+    where = [Path(own)] if own else [d / "xdg-desktop-portal/portals" for d in _data_dirs()]
+    return next((p for d in where if (p := d / f"{name}.portal").is_file()), None)
+
+
+def chooser_backend() -> str | None:
+    """The bus name of the portal backend that draws this session's file
+    choosers, or None when it cannot be told (no configuration found, a
+    wildcard, a file that does not read): the scope is then left to
+    Hyprland's timer, as for a portal that may be cold. Read once, from this
+    process's environment, which is the session's unless hypruse was
+    started with another."""
+    if _backend:
+        return _backend[0]
+    found = None
+    with contextlib.suppress(Exception):
+        conf = _conf_file()
+        prefs = _ini(conf)["preferred"] if conf is not None else {}
+        names = [n.strip() for n in
+                 prefs.get(_FILE_CHOOSER_IMPL, prefs.get("default", "")).split(";")]
+        if "none" in names or "*" in names:
+            names = []  # no chooser portal, or any of them: not told here
+        for name in names:
+            path = _portal_file(name) if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else None
+            if path is None:
+                continue
+            portal = _ini(path)["portal"]
+            if _FILE_CHOOSER_IMPL in portal.get("Interfaces", "").split(";"):
+                found = portal.get("DBusName") or None
+                break
+    _backend.append(found)
+    return found
+
+
+def backend_running() -> bool:
+    """Whether the backend that draws file choosers owns its bus name now:
+    its next chooser maps about when the press returns. False when unknown."""
+    name = chooser_backend()
+    if name is None:
+        return False
+    try:
+        bus = dbuswire.connection(_session_bus())
+        # the frontend too: it can be down while a backend is up
+        return all(bus.call(*_BUS, "NameHasOwner", "s", [n], timeout=1.0)[0]
+                   for n in ("org.freedesktop.portal.Desktop", name))
+    except Exception:
+        return False

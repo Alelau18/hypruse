@@ -208,7 +208,7 @@ def test_a_selector_on_pointer_says_when_its_window_is_new(monkeypatch):
     monkeypatch.setattr(srv.hyprctl, "query",
                         lambda cmd: clients if cmd == "clients" else {"address": "0xa1"})
     monkeypatch.setattr(srv, "_note_clients", REAL_NOTE_CLIENTS)
-    monkeypatch.setattr(srv, "_freshen", lambda client: None)
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: None)
     monkeypatch.setattr(srv, "_scroll_in_background", lambda *a: srv._acted("scrolled", "none"))
     monkeypatch.setattr(srv, "_known_clients", set())  # the agent has seen nothing
     out = srv.pointer("scroll", scroll_dy=1, window="class:htop", background=True)

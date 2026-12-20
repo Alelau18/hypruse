@@ -401,10 +401,14 @@ and reading the tree again does not change that. Probe L1 (Hyprland
   next title or class change. `background.enrolled` reads the process's
   own set and the tag (or calm's `hypruse-agent` tag), so a CLI verb does
   not set it again. It does nothing in read-only mode, in a dry run or
-  outside `HYPRUSE_CONFINE`, and its own failure never fails the call.
+  outside `HYPRUSE_CONFINE`, and its own failure never fails the call. An
+  acting call passes `acting=True` and enrolls whatever hidden window it
+  works on; a read enrolls only the agent's own (`_agents_own`: a window
+  `launch` recorded, or one on an agent workspace), so reading a window the
+  human parked on a workspace of theirs sets nothing on it.
 - There is no off: in 0.57.2 the timer forgets a window only when it is
   destroyed, and `render_unfocused 0` plus untagging left it getting
-  frames. That is why only windows the agent touches are enrolled, and why
+  frames. That is why only windows the agent works on are enrolled, and why
   `focus_on_activate` and `CALM_TAG` stay untouched (doctor's `calmed()`
   keeps its meaning).
 - `a11y.find_elements` reports `placeholder` (`a11y._placeholder`: a
@@ -422,8 +426,8 @@ and reading the tree again does not change that. Probe L1 (Hyprland
   (at most 6 s), then wakes it once. Only the MCP server keeps a feed, so
   a CLI verb has the placeholder check alone.
 
-`wait_for(event="ui")` (`_ui_wait`) builds on this. It enrolls the window,
-then, off the tool lock, reads it every 0.25 s with `find_elements(name=,
+`wait_for(event="ui")` (`_ui_wait`) builds on this. It enrolls the window
+as a read does (the agent's own only), then, off the tool lock, reads it every 0.25 s with `find_elements(name=,
 actionable=False, page_only=<browser>)`, keeping what `ui` would list
 (inside the window). The page-only read matters: a browser's tab takes the
 page's title at the commit, before the page is in the tree. A placeholder

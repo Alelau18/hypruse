@@ -347,7 +347,7 @@ def no_fresh_enrolling(request, monkeypatch):
     monkeypatch.setattr(bg, "_unenrollable", set())
     if request.node.get_closest_marker("e2e") or request.node.get_closest_marker("background"):
         return
-    monkeypatch.setattr(server, "_freshen", lambda client: None)
+    monkeypatch.setattr(server, "_freshen", lambda client, **_: None)
 
 
 @pytest.fixture
@@ -367,3 +367,6 @@ def no_dialog_timers(monkeypatch):
     """
     monkeypatch.setattr(dialogs, "_later", lambda delay, fn: None)
     monkeypatch.setattr(dialogs, "_warm", False)  # no test inherits another's portal
+    # and no test reads the developer's portal configuration: a test of
+    # that sets it itself
+    monkeypatch.setattr(dialogs, "_backend", [None])

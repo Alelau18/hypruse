@@ -237,6 +237,8 @@ function hl.on(ev, fn)
   return s
 end
 function hl.timer(fn, opts) table.insert(timers, { fn = fn, opts = opts }) end
+notices = {}
+hl.notification = { create = function(t) table.insert(notices, t) end }
 local function open(cls, id)
   for _, s in ipairs(handlers) do if s.active then s.fn({ class = cls, stable_id = id }) end end
 end
@@ -314,3 +316,211 @@ def test_a_workspace_name_goes_into_the_lua_as_a_string_only():
                           capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "name:web silent"
+
+
+# --- is the portal up ----------------------------------------------------------------
+
+
+@pytest.fixture
+def portal_dirs(tmp_path, monkeypatch):
+    """A machine with only the directories under tmp_path: a config home, one
+    data directory with portal files, and Hyprland as the desktop."""
+    data = tmp_path / "share"
+    portals = data / "xdg-desktop-portal" / "portals"
+    portals.mkdir(parents=True)
+    (portals / "hyprland.portal").write_text(
+        "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.hyprland\n"
+        "Interfaces=org.freedesktop.impl.portal.Screenshot;\n")
+    (portals / "gtk.portal").write_text(
+        "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\n"
+        "Interfaces=org.freedesktop.impl.portal.FileChooser;"
+        "org.freedesktop.impl.portal.Print;\n")
+    (portals / "kde.portal").write_text(
+        "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.kde\n"
+        "Interfaces=org.freedesktop.impl.portal.FileChooser;\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "xdg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "home-share"))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data))
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "Hyprland")
+    monkeypatch.delenv("XDG_DESKTOP_PORTAL_DIR", raising=False)
+    monkeypatch.setattr(dialogs, "_SYSCONF", tmp_path / "etc")  # never this machine's /etc
+    monkeypatch.setattr(dialogs, "_backend", [])
+    return data / "xdg-desktop-portal"
+
+
+def test_the_chooser_backend_is_the_first_preferred_one_that_draws_choosers(portal_dirs):
+    (portal_dirs / "hyprland-portals.conf").write_text("[preferred]\ndefault=hyprland;gtk")
+    assert dialogs.chooser_backend() == "org.freedesktop.impl.portal.desktop.gtk"
+
+
+def test_a_backend_named_for_the_file_chooser_wins_over_the_default(portal_dirs):
+    (portal_dirs / "hyprland-portals.conf").write_text(
+        "[preferred]\ndefault=hyprland;gtk\norg.freedesktop.impl.portal.FileChooser=kde\n")
+    assert dialogs.chooser_backend() == "org.freedesktop.impl.portal.desktop.kde"
+
+
+def test_an_indented_line_is_a_key_of_its_own_as_gkeyfile_reads_it(portal_dirs):
+    # configparser alone would make it the continuation of default's value
+    (portal_dirs / "hyprland-portals.conf").write_text(
+        "[preferred]\ndefault=kde;\n  org.freedesktop.impl.portal.FileChooser=gtk\n")
+    assert dialogs.chooser_backend() == "org.freedesktop.impl.portal.desktop.gtk"
+
+
+def test_the_users_own_configuration_comes_before_the_systems(portal_dirs, tmp_path):
+    (portal_dirs / "hyprland-portals.conf").write_text("[preferred]\ndefault=gtk\n")
+    own = tmp_path / "config" / "xdg-desktop-portal"
+    own.mkdir(parents=True)
+    (own / "portals.conf").write_text("[preferred]\ndefault=kde\n")
+    assert dialogs.chooser_backend() == "org.freedesktop.impl.portal.desktop.kde"
+
+
+def test_the_systems_etc_comes_before_the_data_directories(portal_dirs, tmp_path):
+    (portal_dirs / "hyprland-portals.conf").write_text("[preferred]\ndefault=gtk\n")
+    etc = tmp_path / "etc" / "xdg-desktop-portal"
+    etc.mkdir(parents=True)
+    (etc / "hyprland-portals.conf").write_text("[preferred]\ndefault=kde\n")
+    assert dialogs.chooser_backend() == "org.freedesktop.impl.portal.desktop.kde"
+
+
+def test_a_portal_directory_of_its_own_stands_in_for_all_the_others(portal_dirs, tmp_path,
+                                                                    monkeypatch):
+    (portal_dirs / "hyprland-portals.conf").write_text("[preferred]\ndefault=gtk\n")
+    own = tmp_path / "own"
+    own.mkdir()
+    (own / "portals.conf").write_text("[preferred]\ndefault=mine\n")
+    (own / "mine.portal").write_text(
+        "[portal]\nDBusName=org.example.Mine\n"
+        "Interfaces=org.freedesktop.impl.portal.FileChooser;\n")
+    monkeypatch.setenv("XDG_DESKTOP_PORTAL_DIR", str(own))
+    assert dialogs.chooser_backend() == "org.example.Mine"
+
+
+@pytest.mark.parametrize("conf", [
+    None, "[preferred]\ndefault=*\n", "[preferred]\ndefault=none\n",
+    "[preferred]\ndefault=gtk;none\n",  # a none anywhere switches the interface off
+    "[preferred]\ndefault=hyprland\n", "not an ini file",
+    "[preferred]\ndefault: gtk\n",  # GKeyFile does not load it, so the portal skips the file
+    "[preferred]\ndefault=../../etc/passwd\n"])
+def test_a_backend_that_cannot_be_told_is_not_guessed(portal_dirs, conf):
+    if conf is not None:
+        (portal_dirs / "hyprland-portals.conf").write_text(conf)
+    assert dialogs.chooser_backend() is None
+    assert dialogs.backend_running() is False
+
+
+class FakeBus:
+    def __init__(self, owners=()):
+        self.owners, self.asked = set(owners), []
+
+    def call(self, dest, path, iface, member, sig="", args=(), timeout=10.0):
+        self.asked.append((member, tuple(args)))
+        if member == "NameHasOwner":
+            return [args[0] in self.owners]
+        raise AssertionError(member)
+
+
+GTK = "org.freedesktop.impl.portal.desktop.gtk"
+FRONT = "org.freedesktop.portal.Desktop"
+
+
+def test_a_backend_and_a_frontend_that_own_their_names_are_running(monkeypatch):
+    monkeypatch.setattr(dialogs, "_backend", [GTK])
+    bus = FakeBus(owners=[GTK, FRONT])
+    monkeypatch.setattr(dialogs.dbuswire, "connection", lambda address: bus)
+    assert dialogs.backend_running() is True
+    bus.owners.discard(FRONT)  # the frontend can be down while a backend is up
+    assert dialogs.backend_running() is False
+    bus.owners = {FRONT}
+    assert dialogs.backend_running() is False
+
+
+def test_a_bus_that_cannot_be_reached_says_not_running(monkeypatch):
+    monkeypatch.setattr(dialogs, "_backend", [GTK])
+    assert dialogs.backend_running() is False  # conftest: no D-Bus sockets in unit tests
+
+
+def test_a_portal_up_before_the_press_ends_the_scope_two_seconds_after_it(evals, monkeypatch):
+    # no chooser was ever seen by this process, which used to mean 15 s
+    later = []
+    monkeypatch.setattr(dialogs, "_later", lambda delay, fn: later.append((delay, fn)))
+    monkeypatch.setattr(dialogs, "backend_running", lambda: True)
+    scope = dialogs.arm({"workspace": _ws(99)}, FakeFeed())
+    dialogs.release(scope)
+    ((delay, fn),) = later
+    assert delay == dialogs.END_AFTER_S and scope.warm
+    fn()
+    assert evals[-1].startswith("local f") and scope.ended
+
+
+def test_a_backend_the_press_itself_started_does_not_count_as_up(evals, monkeypatch):
+    # it owns its name within a second, and maps its first chooser seconds
+    # later: asked before the press, never after it
+    later, running = [], [False]
+    monkeypatch.setattr(dialogs, "_later", lambda delay, fn: later.append(fn))
+    monkeypatch.setattr(dialogs, "backend_running", lambda: running[0])
+    scope = dialogs.arm({"workspace": _ws(99)}, FakeFeed())
+    running[0] = True  # the press started it
+    dialogs.release(scope)
+    later[0]()
+    assert not scope.ended and len(evals) == 1  # left to Hyprland's own timer
+
+
+def test_the_bus_is_asked_before_the_rule_goes_on(evals, monkeypatch):
+    # a bus that answers slowly must not add its seconds to the rule's time on
+    seen = []
+    monkeypatch.setattr(dialogs, "backend_running", lambda: seen.append(len(evals)) or True)
+    scope = dialogs.arm({"workspace": _ws(99)}, FakeFeed())
+    assert seen == [0] and scope.warm and len(evals) == 1
+
+
+# --- the notice --------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(_LUA is None, reason="no Lua interpreter installed")
+def test_a_chooser_sent_to_the_agents_workspace_is_said_on_the_humans_screen():
+    script = "\n".join([
+        _HL,
+        dialogs._arm_code("99", "a"),
+        'open("kitty", 1); assert(#notices == 0)',  # not a chooser
+        'open("xdg-desktop-portal-gtk", 2)',
+        'assert(#notices == 1 and notices[1].timeout == 8000)',
+        'assert(notices[1].text:find("a file dialog opened where an agent is working", 1, true))',
+        'assert(notices[1].text:sub(-12) == "workspace 99")',
+        'assert(HYPRUSE_DLG_N["99"] == 0 and not rules[1].enabled)',  # and the scope ended
+        'open("xdg-desktop-portal-gtk", 3); assert(#notices == 1)',  # the rule is off: no notice
+    ])
+    done = subprocess.run([_LUA, "-"], input=script, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.skipif(_LUA is None, reason="no Lua interpreter installed")
+def test_the_notice_names_the_workspace_the_chooser_is_on():
+    # with scopes armed for two workspaces, or a rule of the human's own, the
+    # chooser need not be on the workspace of the scope whose handler says it
+    script = "\n".join([
+        _HL,
+        dialogs._arm_code("99", "a"),
+        'for _, s in ipairs(handlers) do s.fn({ class = "xdg-desktop-portal-gtk", stable_id = 4,',
+        '  workspace = { id = 98, name = "98" } }) end',
+        'assert(#notices == 1 and notices[1].text:sub(-12) == "workspace 98")',
+        dialogs._arm_code("99", "b"),  # a window that says nothing usable: the scope's own
+        'for _, s in ipairs(handlers) do if s.active then s.fn({ class = "xdg-desktop-portal-gtk",',
+        '  stable_id = 5, workspace = { name = "" } }) end end',
+        'assert(#notices == 2 and notices[2].text:sub(-12) == "workspace 99")',
+    ])
+    done = subprocess.run([_LUA, "-"], input=script, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.skipif(_LUA is None, reason="no Lua interpreter installed")
+def test_a_hyprland_without_notifications_still_ends_the_scope():
+    script = "\n".join([
+        _HL,
+        "hl.notification = nil",
+        dialogs._arm_code("99", "a"),
+        'open("xdg-desktop-portal-gtk", 2)',
+        'assert(HYPRUSE_DLG_N["99"] == 0 and not rules[1].enabled)',
+    ])
+    done = subprocess.run([_LUA, "-"], input=script, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

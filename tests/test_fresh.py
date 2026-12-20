@@ -150,7 +150,7 @@ def test_a_failed_enrollment_never_fails_the_call(desk, real_freshen, monkeypatc
 @pytest.fixture
 def freshened(monkeypatch):
     seen = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: seen.append(client["address"]))
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: seen.append(client["address"]))
     return seen
 
 
@@ -188,7 +188,7 @@ def test_ui_enrolls_a_hidden_window_before_reading_it(desk, freshened, monkeypat
 
 def test_a_hidden_window_screenshot_is_enrolled_first(desk, freshened, monkeypatch):
     order = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: order.append("enroll"))
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: order.append("enroll"))
     monkeypatch.setattr(srv, "_deliver_capture",
                         lambda *a, **k: order.append("capture") or ["image"])
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
@@ -198,7 +198,7 @@ def test_a_hidden_window_screenshot_is_enrolled_first(desk, freshened, monkeypat
 
 def test_click_ui_enrolls_before_it_looks_the_control_up(desk, monkeypatch):
     order = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: order.append("enroll"))
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: order.append("enroll"))
     monkeypatch.setattr(srv, "_ui_read", lambda *a, **k: order.append("read") or "no tree")
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
     monkeypatch.setattr(srv.trust, "guard_seat", lambda: None)
@@ -208,7 +208,7 @@ def test_click_ui_enrolls_before_it_looks_the_control_up(desk, monkeypatch):
 
 def test_click_ui_by_mark_enrolls_the_marked_window(desk, monkeypatch):
     seen = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: seen.append(client["address"]))
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: seen.append(client["address"]))
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
     monkeypatch.setattr(srv.trust, "guard_seat", lambda: None)
     monkeypatch.setattr(srv, "_last_marks", {
@@ -222,7 +222,8 @@ def test_click_ui_by_mark_enrolls_the_marked_window(desk, monkeypatch):
 
 def test_keyboard_in_the_background_enrolls_its_window(desk, monkeypatch):
     order = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: order.append(("enroll", client["address"])))
+    monkeypatch.setattr(srv, "_freshen",
+                        lambda client, **_: order.append(("enroll", client["address"])))
     monkeypatch.setattr(srv, "_keyboard_in_background",
                         lambda client, *a: order.append(("keys", client["address"])) or "sent")
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
@@ -234,7 +235,8 @@ def test_keyboard_in_the_background_enrolls_its_window(desk, monkeypatch):
 
 def test_a_background_scroll_enrolls_its_window(desk, monkeypatch):
     order = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: order.append(("enroll", client["address"])))
+    monkeypatch.setattr(srv, "_freshen",
+                        lambda client, **_: order.append(("enroll", client["address"])))
     monkeypatch.setattr(srv, "_scroll_in_background",
                         lambda client, *a: order.append(("scroll", client["address"])) or "done")
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
@@ -245,7 +247,7 @@ def test_a_background_scroll_enrolls_its_window(desk, monkeypatch):
 
 def test_a_scroll_on_the_humans_window_enrolls_nothing(desk, monkeypatch):
     seen = []
-    monkeypatch.setattr(srv, "_freshen", lambda client: seen.append(client["address"]))
+    monkeypatch.setattr(srv, "_freshen", lambda client, **_: seen.append(client["address"]))
     monkeypatch.setattr(srv, "_scroll_target", lambda window, sh, background: (HUMAN, False))
     monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
 
@@ -406,3 +408,72 @@ def test_unshown_reads_only_the_workspaces_on_screen():
     special = [{**MONITORS[0], "specialWorkspace": {"id": -98, "name": "special:x"}}]
     assert shot.unshown({**HIDDEN, "workspace": {"id": -98, "name": "special:x"}},
                         special) is False
+
+
+# --- whose windows are kept drawing -----------------------------------------------
+
+PARKED = dict(HIDDEN, address="0xp", stableId="79", workspace={"id": 5, "name": "5"})
+
+
+def test_a_read_sets_nothing_on_a_hidden_window_that_is_not_the_agents(desk, real_freshen):
+    # one the human parked on a workspace of theirs: enrolling cannot be
+    # undone, and it would draw at misc:render_unfocused_fps until it closes
+    desk["clients"].append(dict(PARKED))
+    srv._freshen(dict(PARKED))
+    assert desk["dispatched"] == [] and not bg.enrolled(PARKED)
+
+
+def test_an_action_enrolls_any_hidden_window_it_works_on(desk, real_freshen):
+    desk["clients"].append(dict(PARKED))
+    srv._freshen(dict(PARKED), acting=True)
+    assert desk["dispatched"][0] == ("setprop", "address:0xp", "render_unfocused", "1")
+
+
+def test_a_read_enrolls_a_window_the_agent_opened_wherever_it_is(desk, real_freshen, monkeypatch):
+    desk["clients"].append(dict(PARKED))
+    monkeypatch.setattr(srv.trust, "_owned", {hyprctl.window_key(PARKED)})
+    srv._freshen(dict(PARKED))
+    assert desk["dispatched"][0] == ("setprop", "address:0xp", "render_unfocused", "1")
+
+
+def test_a_read_enrolls_a_window_on_a_workspace_of_the_agents(desk, real_freshen):
+    srv._freshen(dict(HIDDEN))  # workspace 92, inside the default 99-90
+    assert desk["dispatched"][0] == ("setprop", "address:0xb", "render_unfocused", "1")
+
+
+def test_click_ui_enrolls_as_an_action(desk, monkeypatch):
+    seen = []
+    monkeypatch.setattr(srv, "_freshen", lambda client, acting=False: seen.append(acting))
+    monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
+    monkeypatch.setattr(srv, "_ui_read", lambda *a, **k: "no tree")
+    srv.click_ui(name="Docs", window="0xb")
+    assert seen == [True]
+
+
+@pytest.fixture
+def how(monkeypatch):
+    """How each call enrolled its window: True as an action, False as a read."""
+    seen = []
+    monkeypatch.setattr(srv, "_freshen", lambda client, acting=False: seen.append(acting))
+    monkeypatch.setattr(srv.safety, "touch", lambda *a: None)
+    monkeypatch.delenv("HYPRUSE_BACKGROUND")
+    return seen
+
+
+def test_the_reads_enroll_as_reads(desk, how, monkeypatch):
+    monkeypatch.setattr(srv, "_tree_frame", lambda client: "no tree")
+    monkeypatch.setattr(srv, "_deliver_capture", lambda *a, **k: ["image"])
+    srv.ui(window="0xb")
+    srv.screenshot(window="0xb")
+    srv.wait_for("ui", match="Docs", window="0xb", timeout_s=1)
+    assert how == [False, False, False]
+
+
+def test_keyboard_scroll_and_click_enroll_as_actions(desk, how, monkeypatch):
+    monkeypatch.setattr(srv, "_keyboard_in_background", lambda client, *a: "sent")
+    monkeypatch.setattr(srv, "_scroll_in_background", lambda client, *a: "done")
+    monkeypatch.setattr(srv, "_ui_read", lambda *a, **k: "no tree")
+    srv.keyboard("type", text="x", window="0xb")
+    srv.pointer("scroll", scroll_dy=1, window="0xb")
+    srv.click_ui(name="Docs", window="0xb")
+    assert how == [True, True, True]

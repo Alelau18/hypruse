@@ -1041,15 +1041,32 @@ _WAKE_SETTLE = 0.1  # after a wake capture, for the app to draw before the tree 
 _WAKE_TITLE_S = 6.0  # how long the fallback waits for a title after a background action
 
 
-def _freshen(client: dict[str, Any]) -> None:
+def _agents_own(client: dict[str, Any]) -> bool:
+    """Whether a window is the agent's to keep drawing while hidden: one of
+    an app it opened, or one on a workspace set aside for it. (By the launch
+    token, so a window the human opens in a single-instance app the agent
+    started counts as the agent's too.)"""
+    with contextlib.suppress(Exception):
+        # (owned_by_agent: its dialogs and second windows too, by the launch token)
+        return bg.owned_by_agent(client, trust.owned()) or bg.on_agent_workspace(client)
+    return False
+
+
+def _freshen(client: dict[str, Any], acting: bool = False) -> None:
     """Before hypruse acts on or reads a window: when no monitor shows its
     workspace, enroll it once for frames (background.enroll), so its tree
-    and its pixels keep up while it stays hidden. Not in read-only mode or a
+    and its pixels keep up while it stays hidden. Enrollment cannot be
+    undone (Hyprland keeps sending the window frames until it closes, at
+    misc:render_unfocused_fps), so it is for windows the agent works on:
+    any window it acts on (`acting`), and on a read only the agent's own
+    (_agents_own). A read of another hidden window, one the human parked
+    on a workspace of theirs, sets nothing: a page missing from its tree is
+    still fetched by one capture (_wake_hidden). Not in read-only mode or a
     dry run, where hypruse changes nothing; not for a window outside
     HYPRUSE_CONFINE; never a reason for the call to fail."""
     addr = client.get("address")
     if (not addr or READONLY or journal.dry_run() or bg.enrolled(client)
-            or bg.unenrollable(addr)):
+            or bg.unenrollable(addr) or not (acting or _agents_own(client))):
         return
     with contextlib.suppress(Exception):
         trust.guard_client(client)
@@ -1143,7 +1160,7 @@ def _ui_read(
     `offset` counts elements in walk order, before the window-rect filter
     below, so the pages of one tree neither overlap nor skip."""
     client = _resolve_window(window)
-    _freshen(client)
+    _freshen(client)  # a read: click_ui enrolled its window before its lookup
     cls = client.get("class", "the window")
     try:
         got = _tree_frame(client)
@@ -2166,7 +2183,8 @@ def pointer(
                     f"window {sh.window} moved or resized since shot {sh.id}, so the point "
                     "no longer says which of its areas to scroll; nothing was scrolled: take "
                     "a new screenshot, or pass window= with no point")
-            _freshen(client)  # an action on a hidden window gives it frames, as keyboard does
+            # an action on a hidden window gives it frames, as keyboard does
+            _freshen(client, acting=True)
             return _scroll_in_background(client, x, y, scroll_dy, scroll_dx, mods, then,
                                          allow_auth)
         if window:
@@ -2436,7 +2454,7 @@ def keyboard(
     if window:
         target_client = _resolve_window(window)
         if bg.decide(target_client["address"] == _active_address(), background):
-            _freshen(target_client)
+            _freshen(target_client, acting=True)
             return _keyboard_in_background(target_client, action, text, keys, then, allow_auth)
         _refuse_while_held("focusing the window for the keys warps the cursor into it")
     elif bg.decide(True, background):
@@ -2691,7 +2709,7 @@ def click_ui(
                 f"no mark {mark}: the window was resized since marks() (from {list(size)} "
                 f"to {client.get('size')}), so its controls may have moved; call marks() again"
             )
-        _freshen(client)
+        _freshen(client, acting=True)
         item = _last_marks["items"][mark]
         x, y = client["at"][0] + item["dx"], client["at"][1] + item["dy"]
         desc = f"mark {mark} ({item['label']})"
@@ -2702,7 +2720,7 @@ def click_ui(
             control["_field"] = item["field"]
     else:
         client = _resolve_window(window)
-        _freshen(client)
+        _freshen(client, acting=True)
         # the agent's own read of the window, checked live, when it holds;
         # it already applied the name and the index
         recalled = None if setting else _recalled_control(client, name, index)
@@ -5473,8 +5491,9 @@ def _ui_wait(
 ) -> list[Any] | dict[str, Any] | str:
     """wait_for(event='ui'): read the window's tree every _UI_WAIT_STEP
     until a control named like `match` is there (or with `gone`, is not),
-    off the tool lock like the other waits. A hidden window is enrolled for
-    frames first (_freshen); when a read still finds the page missing from
+    off the tool lock like the other waits. A hidden window of the agent's
+    own is enrolled for frames first (_freshen, as a read: another window is
+    left alone); when a read still finds the page missing from
     the tree, one capture wakes it (_wake_hidden), once per wait. A walk
     that stopped early, or a page not yet in the tree, never counts as
     gone."""
@@ -6690,8 +6709,9 @@ def build_app() -> Any:
     """The MCP application with the tools registered for this mode.
     Observation tools are annotated read-only and closed-world (they read
     the local desktop; the one thing they set is render_unfocused, with the
-    hypruse-fresh tag, on a hidden window they read, so that it keeps
-    drawing: _freshen, never in read-only mode); acting tools are annotated
+    hypruse-fresh tag, on a hidden window of the agent's own that they
+    read, so that it keeps drawing: _freshen, never in read-only mode and
+    never on another window); acting tools are annotated
     destructive, since a click or a keypress can do anything the user
     could.
 
